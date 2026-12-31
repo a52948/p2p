@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>P2P WG HTTPS 管理后台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 40px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 20px;
+    }
+    header h1 { margin: 0; font-size: 20px; letter-spacing: 0.2px; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    button, input, select {
+      font: inherit; color: var(--text);
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 12px;
+    }
+    button { cursor: pointer; background: var(--primary); border-color: var(--primary); font-weight: 500; }
+    button:hover { background: var(--primary-hover); }
+    button.ghost { background: transparent; border-color: var(--border); color: var(--text); }
+    button.ghost:hover { background: #334155; }
+    button.danger { background: rgba(239,68,68,0.15); border-color: rgba(239,68,68,0.4); color: #fca5a5; padding: 4px 10px; font-size: 13px; }
+    button.danger:hover { background: rgba(239,68,68,0.3); }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+    }
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px; margin-bottom: 16px;
+    }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+    .kpi .label { color: var(--muted); font-size: 13px; }
+    .kpi .val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .tab { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+    .tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .badge.ok { background: rgba(34,197,94,0.16); color: #86efac; }
+    .badge.off { background: rgba(148,163,184,0.15); color: #cbd5e1; }
+    .badge.warn { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+    .grid-form {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px; margin-bottom: 12px;
+    }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input { width: 100%; }
+    pre {
+      background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow-x: auto; margin: 6px 0 12px; font-size: 12.5px;
+    }
+    .login-box { max-width: 380px; margin: 90px auto; }
+    .err { color: #fca5a5; font-size: 13px; margin-top: 8px; min-height: 20px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .table-wrap { overflow-x: auto; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="loginView" class="wrap">
+    <div class="card login-box">
+      <h2 style="margin:0 0 6px;">P2P WG HTTPS 管理后台</h2>
+      <p class="muted" style="margin:0 0 14px;">请输入服务端配置的认证 Token 登录。</p>
+      <div class="field">
+        <label for="tokenInput">认证 Token</label>
+        <input id="tokenInput" type="password" placeholder="输入 Token（若服务端未设 Token 可留空）">
+      </div>
+      <div style="margin-top:12px;">
+        <button id="loginBtn" style="width:100%;">登录</button>
+      </div>
+      <div id="loginErr" class="err"></div>
+    </div>
+  </div>
+
+  <div id="appView" class="wrap hidden">
+    <header>
+      <div>
+        <h1>P2P WG HTTPS 管理后台</h1>
+        <div class="muted" id="subInfo">运行状态加载中...</div>
+      </div>
+      <div class="toolbar">
+        <label class="muted" style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="autoRefresh" checked> 自动刷新(5s)
+        </label>
+        <button class="ghost" id="refreshBtn">刷新</button>
+        <button class="ghost" id="logoutBtn">退出</button>
+      </div>
+    </header>
+
+    <div class="kpis">
+      <div class="kpi"><div class="label">在线节点</div><div class="val" id="kpiNodes">0</div></div>
+      <div class="kpi"><div class="label">活跃网络 (Network)</div><div class="val" id="kpiNetworks">0</div></div>
+      <div class="kpi"><div class="label">WSS Relay 连接</div><div class="val" id="kpiRelays">0</div></div>
+      <div class="kpi"><div class="label">服务端运行时间</div><div class="val" id="kpiUptime" style="font-size:20px;margin-top:9px;">-</div></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="nodes">在线节点</button>
+      <button class="tab" data-tab="gen">配置生成器</button>
+    </div>
+
+    <div id="tabNodes" class="card">
+      <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;">
+        <strong>节点列表</strong>
+        <input id="filterInput" placeholder="按 Network / Node ID 搜索..." style="min-width:220px;">
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Network</th>
+              <th>Node ID</th>
+              <th>STUN 公网地址</th>
+              <th>信令状态</th>
+              <th>Relay 状态</th>
+              <th>上线时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="nodesBody">
+            <tr><td colspan="7" class="muted">暂无在线节点</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="tabGen" class="card hidden">
+      <strong style="display:block;margin-bottom:10px;">一键生成客户端与 WireGuard 配置</strong>
+      <div class="grid-form">
+        <div class="field"><label>中心节点 HTTPS URL</label><input id="gServer" placeholder="https://vpn.example.com"></div>
+        <div class="field"><label>Network ID</label><input id="gNetwork" value="my-lan"></div>
+        <div class="field"><label>本机 Node ID</label><input id="gNode" value="node-a"></div>
+        <div class="field"><label>对端 Peer ID</label><input id="gPeer" value="node-b"></div>
+        <div class="field"><label>Token</label><input id="gToken" placeholder="与服务端一致"></div>
+        <div class="field"><label>混淆 PSK (obfs_psk)</label><input id="gPsk" value="change-me-strong-obfuscation-psk"></div>
+        <div class="field"><label>本地代理端口 (local_port)</label><input id="gLocalPort" type="number" value="40001"></div>
+        <div class="field"><label>WG ListenPort</label><input id="gWgPort" type="number" value="51820"></div>
+        <div class="field"><label>本机虚拟 IP</label><input id="gMyIP" value="10.10.0.1/24"></div>
+        <div class="field"><label>对端虚拟 IP (AllowedIPs)</label><input id="gPeerIP" value="10.10.0.2/32"></div>
+      </div>
+
+      <div class="row-between">
+        <strong>agent.json</strong>
+        <button class="ghost" onclick="copyText('outAgent')">复制 agent.json</button>
+      </div>
+      <pre id="outAgent" class="mono"></pre>
+
+      <div class="row-between">
+        <strong>wg0.conf（官方 WireGuard）</strong>
+        <button class="ghost" onclick="copyText('outWG')">复制 wg0.conf</button>
+      </div>
+      <pre id="outWG" class="mono"></pre>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN_KEY = "p2pwg_admin_token";
+    let timer = null;
+    let lastData = null;
+
+    const $ = id => document.getElementById(id);
+
+    function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+    function setToken(t) { sessionStorage.setItem(TOKEN_KEY, t); }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "Authorization": "Bearer " + getToken() }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        showLogin("Token 无效或已失效");
+        throw new Error("unauthorized");
+      }
+      return res;
+    }
+
+    function showLogin(msg = "") {
+      if (timer) { clearInterval(timer); timer = null; }
+      $("loginView").classList.remove("hidden");
+      $("appView").classList.add("hidden");
+      $("loginErr").textContent = msg;
+    }
+
+    function showApp() {
+      $("loginView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+      $("gServer").value = location.origin;
+      $("gToken").value = getToken();
+      renderConfigs();
+      loadStatus();
+      restartTimer();
+    }
+
+    function restartTimer() {
+      if (timer) clearInterval(timer);
+      if ($("autoRefresh").checked) {
+        timer = setInterval(loadStatus, 5000);
+      }
+    }
+
+    function formatUptime(sec) {
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      if (d > 0) return `${d}天 ${h}小时`;
+      if (h > 0) return `${h}小时 ${m}分`;
+      return `${m}分 ${sec % 60}秒`;
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    async function loadStatus() {
+      try {
+        const res = await api("/api/v1/status");
+        const data = await res.json();
+        lastData = data;
+        $("kpiNodes").textContent = data.total_nodes;
+        $("kpiNetworks").textContent = data.total_networks;
+        $("kpiRelays").textContent = data.total_relays;
+        $("kpiUptime").textContent = formatUptime(data.uptime_seconds || 0);
+        $("subInfo").textContent = `上次刷新：${new Date().toLocaleTimeString()} · 中心节点 ${location.host}`;
+        renderTable();
+      } catch (_) {}
+    }
+
+    function renderTable() {
+      const tbody = $("nodesBody");
+      const q = ($("filterInput").value || "").trim().toLowerCase();
+      const nodes = (lastData && lastData.nodes || []).filter(n =>
+        !q || n.network.toLowerCase().includes(q) || n.node_id.toLowerCase().includes(q) || (n.endpoint || "").includes(q)
+      );
+      if (!nodes.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无匹配节点</td></tr>';
+        return;
+      }
+      tbody.innerHTML = nodes.map(n => `
+        <tr>
+          <td><span class="mono">${esc(n.network)}</span></td>
+          <td><strong class="mono">${esc(n.node_id)}</strong></td>
+          <td class="mono">${esc(n.endpoint || "探测中...")}</td>
+          <td>${n.signal_online ? '<span class="badge ok">在线</span>' : '<span class="badge off">离线</span>'}</td>
+          <td>${n.relay_online ? '<span class="badge ok">已连</span>' : '<span class="badge warn">未连</span>'}</td>
+          <td class="muted">${esc(n.connected_at ? new Date(n.connected_at).toLocaleString() : "-")}</td>
+          <td><button class="danger" onclick="kickNode('${esc(n.network)}','${esc(n.node_id)}')">踢出</button></td>
+        </tr>
+      `).join("");
+    }
+
+    async function kickNode(network, nodeId) {
+      if (!confirm(`确定要断开 ${network}/${nodeId} 的连接吗？`)) return;
+      try {
+        await api("/api/v1/kick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ network, node_id: nodeId })
+        });
+        loadStatus();
+      } catch (_) {}
+    }
+
+    function renderConfigs() {
+      const cfg = {
+        server_url: $("gServer").value.trim() || location.origin,
+        network: $("gNetwork").value.trim() || "my-lan",
+        node_id: $("gNode").value.trim() || "node-a",
+        token: $("gToken").value.trim(),
+        obfs_psk: $("gPsk").value.trim() || "change-me-strong-obfuscation-psk",
+        wg_listen_port: parseInt($("gWgPort").value, 10) || 51820,
+        udp_bind_addr: "0.0.0.0:0",
+        stun_servers: [
+          "stun.cloudflare.com:3478",
+          "stun.l.google.com:19302",
+          "stun.miwifi.com:3478"
+        ],
+        peers: [
+          {
+            peer_id: $("gPeer").value.trim() || "node-b",
+            local_port: parseInt($("gLocalPort").value, 10) || 40001
+          }
+        ],
+        insecure_skip_verify: false
+      };
+      $("outAgent").textContent = JSON.stringify(cfg, null, 2);
+
+      const wg = `[Interface]
+PrivateKey = <${cfg.node_id.toUpperCase()}_WG_PRIVATE_KEY>
+Address = ${$("gMyIP").value.trim() || "10.10.0.1/24"}
+ListenPort = ${cfg.wg_listen_port}
+
+[Peer]
+# ${cfg.peers[0].peer_id}
+PublicKey = <${cfg.peers[0].peer_id.toUpperCase()}_WG_PUBLIC_KEY>
+AllowedIPs = ${$("gPeerIP").value.trim() || "10.10.0.2/32"}
+Endpoint = 127.0.0.1:${cfg.peers[0].local_port}
+PersistentKeepalive = 25`;
+      $("outWG").textContent = wg;
+    }
+
+    function copyText(id) {
+      navigator.clipboard.writeText($(id).textContent).catch(() => {});
+    }
+
+    $("loginBtn").onclick = async () => {
+      setToken($("tokenInput").value.trim());
+      try {
+        const res = await fetch("/api/v1/status", { headers: { "Authorization": "Bearer " + getToken() } });
+        if (res.status === 401) {
+          $("loginErr").textContent = "Token 错误，请重试。";
+          return;
+        }
+        showApp();
+      } catch (e) {
+        $("loginErr").textContent = "无法连接服务端：" + e.message;
+      }
+    };
+    $("tokenInput").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
+    $("logoutBtn").onclick = () => { sessionStorage.removeItem(TOKEN_KEY); showLogin(); };
+    $("refreshBtn").onclick = loadStatus;
+    $("autoRefresh").onchange = restartTimer;
+    $("filterInput").oninput = renderTable;
+
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const t = btn.dataset.tab;
+        $("tabNodes").classList.toggle("hidden", t !== "nodes");
+        $("tabGen").classList.toggle("hidden", t !== "gen");
+      };
+    });
+
+    ["gServer","gNetwork","gNode","gPeer","gToken","gPsk","gLocalPort","gWgPort","gMyIP","gPeerIP"]
+      .forEach(id => $(id).addEventListener("input", renderConfigs));
+
+    // Auto-login if token already stored or server requires no token.
+    (async () => {
+      const res = await fetch("/api/v1/status", { headers: { "Authorization": "Bearer " + getToken() } }).catch(() => null);
+      if (res && res.ok) showApp();
+    })();
+  </script>
+</body>
+</html>
