@@ -184,6 +184,9 @@ func (a *Agent) sendWGPacket(peerID string, wgPayload []byte) error {
 	if ps != nil {
 		if directAddr := ps.getDirectAddr(); directAddr != nil {
 			if _, err := a.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
+				if a.cfg.Debug && (len(wgPayload) == 148 || len(wgPayload) == 92 || len(wgPayload) == 64 || len(wgPayload) == 32) {
+					log.Printf("[P2P-TX] to=%s via=DIRECT addr=%s wg_len=%d", peerID, directAddr, len(wgPayload))
+				}
 				return nil
 			} else if a.cfg.Debug {
 				log.Printf("[P2P-DBG] UDP send to %s (%s) failed: %v (fallback relay)", peerID, directAddr, err)
@@ -197,6 +200,9 @@ func (a *Agent) sendWGPacket(peerID string, wgPayload []byte) error {
 	frame, err := proto.EncodeRelayFrame(a.cfg.NodeID, peerID, obfsPkt)
 	if err != nil {
 		return err
+	}
+	if a.cfg.Debug && (len(wgPayload) == 148 || len(wgPayload) == 92 || len(wgPayload) == 64 || len(wgPayload) == 32) {
+		log.Printf("[P2P-TX] to=%s via=RELAY wg_len=%d", peerID, len(wgPayload))
 	}
 	return rc.WriteMessage(ws.OpBinary, frame)
 }
@@ -411,6 +417,9 @@ func (a *Agent) readExternalUDP() {
 			ps := a.peers[srcID]
 			a.mu.RUnlock()
 			if ps != nil {
+				if a.cfg.Debug && (len(wgPayload) == 148 || len(wgPayload) == 92 || len(wgPayload) == 64 || len(wgPayload) == 32) {
+					log.Printf("[P2P-RX] from=%s via=DIRECT addr=%s wg_len=%d", srcID, raddr, len(wgPayload))
+				}
 				ps.recordDirect(raddr)
 				a.bind.Inject(srcID, wgPayload)
 			} else if a.cfg.Debug {
@@ -789,6 +798,9 @@ func (a *Agent) relayLoop() {
 			_, _, wgPayload, err := proto.DecodeRelayFrame(payload)
 			if err != nil {
 				continue
+			}
+			if a.cfg.Debug && (len(wgPayload) == 148 || len(wgPayload) == 92 || len(wgPayload) == 64 || len(wgPayload) == 32) {
+				log.Printf("[P2P-RX] from=%s via=RELAY wg_len=%d", srcID, len(wgPayload))
 			}
 			a.bind.Inject(srcID, wgPayload)
 		}
