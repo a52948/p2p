@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,47 +16,44 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+
 	"p2p-wg-https/internal/obfs"
+	"p2p-wg-https/internal/p2pbind"
 	"p2p-wg-https/internal/proto"
 	"p2p-wg-https/internal/stun"
+	"p2p-wg-https/internal/wgkey"
 	"p2p-wg-https/internal/ws"
 )
 
-type PeerMapping struct {
-	PeerID    string `json:"peer_id"`
-	LocalPort int    `json:"local_port"` // Local UDP port where official WireGuard sets Endpoint = 127.0.0.1:<local_port>
-}
+const (
+	defaultTUNName = "p2pwg0"
+	defaultMTU     = 1280
+)
 
 type AgentConfig struct {
-	ServerURL          string        `json:"server_url"` // e.g. https://vpn.example.com
-	Network            string        `json:"network"`
-	NodeID             string        `json:"node_id"`
-	Token              string        `json:"token"`
-	ObfsPSK            string        `json:"obfs_psk"`
-	WGListenPort       int           `json:"wg_listen_port"` // Local official WireGuard ListenPort
-	UDPBindAddr        string        `json:"udp_bind_addr"`  // External UDP socket shared by STUN + P2P (default :0)
-	STUNServers        []string      `json:"stun_servers"`
-	Peers              []PeerMapping `json:"peers"`
-	InsecureSkipVerify bool          `json:"insecure_skip_verify"`
+	ServerURL          string   `json:"server_url"`
+	Network            string   `json:"network"`
+	NodeID             string   `json:"node_id"`
+	Token              string   `json:"token"`
+	ObfsPSK            string   `json:"obfs_psk"`
+	TUNName            string   `json:"tun_name,omitempty"`
+	UDPBindAddr        string   `json:"udp_bind_addr,omitempty"`
+	STUNServers        []string `json:"stun_servers,omitempty"`
+	InsecureSkipVerify bool     `json:"insecure_skip_verify,omitempty"`
 }
 
 type peerState struct {
-	id         string
-	localPort  int
-	localConn  *net.UDPConn
-	wgPeerAddr *net.UDPAddr // Observed 127.0.0.1:<ephemeral_or_listen_port> of local WG
+	id        string
+	wgPubKey  string
+	virtualIP string
 
 	mu             sync.RWMutex
-	remoteSTUN     *net.UDPAddr // Public endpoint reported by signaling server
-	directAddr     *net.UDPAddr // Verified working direct UDP address
+	remoteSTUN     *net.UDPAddr
+	directAddr     *net.UDPAddr
 	lastDirectSeen time.Time
 	mode           string // "DIRECT" or "RELAY"
-}
-
-func (p *peerState) isDirect() bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.directAddr != nil && time.Since(p.lastDirectSeen) < 25*time.Second
 }
 
 func (p *peerState) recordDirect(addr *net.UDPAddr) {
@@ -65,7 +63,7 @@ func (p *peerState) recordDirect(addr *net.UDPAddr) {
 	p.lastDirectSeen = time.Now()
 	if p.mode != "DIRECT" {
 		p.mode = "DIRECT"
-		log.Printf("[P2P] peer=%s mode=DIRECT addr=%s", p.id, addr.String())
+		log.Printf("[P2P] peer=%s vip=%s mode=DIRECT addr=%s", p.id, p.virtualIP, addr.String())
 	}
 }
 
@@ -83,21 +81,25 @@ func (p *peerState) checkFallback() {
 	defer p.mu.Unlock()
 	if p.mode == "DIRECT" && time.Since(p.lastDirectSeen) >= 25*time.Second {
 		p.mode = "RELAY"
-		log.Printf("[P2P] peer=%s mode=RELAY (direct timeout)", p.id)
+		log.Printf("[P2P] peer=%s vip=%s mode=RELAY (direct timeout)", p.id, p.virtualIP)
 	}
 }
 
 type Agent struct {
-	cfg        AgentConfig
-	cipher     *obfs.Cipher
-	udpConn    *net.UDPConn
-	wgLocalDst *net.UDPAddr
-	peers      map[string]*peerState
+	cfg     AgentConfig
+	keys    wgkey.KeyPair
+	cipher  *obfs.Cipher
+	udpConn *net.UDPConn
+	bind    *p2pbind.Bind
 
 	mu         sync.RWMutex
+	peers      map[string]*peerState
 	sigConn    *ws.Conn
 	relayConn  *ws.Conn
 	myEndpoint string
+	virtualIP  string
+	wgDev      *device.Device
+	tunDev     tun.Device
 
 	stunMu   sync.Mutex
 	stunWait map[[12]byte]chan *net.UDPAddr
@@ -109,14 +111,11 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if cfg.Network == "" {
 		cfg.Network = "default"
 	}
-	if cfg.NodeID == "" {
-		return nil, fmt.Errorf("node_id is required")
+	if cfg.NodeID == "" || cfg.ServerURL == "" || cfg.ObfsPSK == "" {
+		return nil, fmt.Errorf("server_url, node_id, and obfs_psk are required")
 	}
-	if cfg.ServerURL == "" {
-		return nil, fmt.Errorf("server_url is required")
-	}
-	if cfg.WGListenPort == 0 {
-		cfg.WGListenPort = 51820
+	if cfg.TUNName == "" {
+		cfg.TUNName = defaultTUNName
 	}
 	if cfg.UDPBindAddr == "" {
 		cfg.UDPBindAddr = "0.0.0.0:0"
@@ -129,11 +128,14 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 		}
 	}
 
+	keys, err := wgkey.Generate()
+	if err != nil {
+		return nil, err
+	}
 	c, err := obfs.NewCipher(cfg.ObfsPSK)
 	if err != nil {
 		return nil, err
 	}
-
 	bindAddr, err := net.ResolveUDPAddr("udp", cfg.UDPBindAddr)
 	if err != nil {
 		return nil, err
@@ -143,44 +145,143 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 		return nil, err
 	}
 
-	wgDst, err := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", cfg.WGListenPort))
-	if err != nil {
-		_ = udpConn.Close()
-		return nil, err
-	}
-
 	a := &Agent{
-		cfg:        cfg,
-		cipher:     c,
-		udpConn:    udpConn,
-		wgLocalDst: wgDst,
-		peers:      make(map[string]*peerState),
-		stunWait:   make(map[[12]byte]chan *net.UDPAddr),
+		cfg:      cfg,
+		keys:     keys,
+		cipher:   c,
+		udpConn:  udpConn,
+		peers:    make(map[string]*peerState),
+		stunWait: make(map[[12]byte]chan *net.UDPAddr),
+	}
+	a.bind = p2pbind.New(a.sendWGPacket)
+	return a, nil
+}
+
+func (a *Agent) sendWGPacket(peerID string, wgPayload []byte) error {
+	inner, err := proto.EncodeRelayFrame(a.cfg.NodeID, peerID, wgPayload)
+	if err != nil {
+		return err
+	}
+	obfsPkt, err := a.cipher.Seal(obfs.PacketWGData, inner)
+	if err != nil {
+		return err
 	}
 
-	for _, pm := range cfg.Peers {
-		if pm.PeerID == "" || pm.LocalPort == 0 {
+	a.mu.RLock()
+	ps := a.peers[peerID]
+	rc := a.relayConn
+	a.mu.RUnlock()
+
+	if ps != nil {
+		if directAddr := ps.getDirectAddr(); directAddr != nil {
+			if _, err := a.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
+				return nil
+			}
+		}
+	}
+
+	if rc == nil {
+		return fmt.Errorf("relay not connected")
+	}
+	frame, err := proto.EncodeRelayFrame(a.cfg.NodeID, peerID, obfsPkt)
+	if err != nil {
+		return err
+	}
+	return rc.WriteMessage(ws.OpBinary, frame)
+}
+
+func (a *Agent) ensureWireGuardUp(virtualIP, subnet string) error {
+	prefixLen := 24
+	if subnet != "" {
+		if pfx, err := netip.ParsePrefix(subnet); err == nil {
+			prefixLen = pfx.Bits()
+		}
+	}
+	a.mu.Lock()
+	if a.wgDev != nil {
+		a.mu.Unlock()
+		return nil
+	}
+	a.virtualIP = virtualIP
+	a.mu.Unlock()
+
+	tunDev, err := tun.CreateTUN(a.cfg.TUNName, defaultMTU)
+	if err != nil {
+		return fmt.Errorf("create TUN %s failed (run as Administrator/root; on Windows ensure wintun.dll is beside exe): %w", a.cfg.TUNName, err)
+	}
+	realName, err := tunDev.Name()
+	if err != nil {
+		realName = a.cfg.TUNName
+	}
+
+	if err := configureInterface(realName, virtualIP, prefixLen, defaultMTU); err != nil {
+		_ = tunDev.Close()
+		return err
+	}
+
+	logger := device.NewLogger(device.LogLevelError, "[WG] ")
+	wgDev := device.NewDevice(tunDev, a.bind, logger)
+
+	privHex, err := wgkey.Base64ToHex(a.keys.PrivateKeyBase64)
+	if err != nil {
+		wgDev.Close()
+		return err
+	}
+	if err := wgDev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\n", privHex)); err != nil {
+		wgDev.Close()
+		return fmt.Errorf("wg IpcSet private_key: %w", err)
+	}
+	if err := wgDev.Up(); err != nil {
+		wgDev.Close()
+		return fmt.Errorf("wg Up: %w", err)
+	}
+
+	a.mu.Lock()
+	a.tunDev = tunDev
+	a.wgDev = wgDev
+	a.mu.Unlock()
+
+	log.Printf("[WG] embedded WireGuard UP on %s (%s/%d, mtu=%d)", realName, virtualIP, prefixLen, defaultMTU)
+	return nil
+}
+
+func (a *Agent) syncPeers(infos []proto.PeerInfo) {
+	a.mu.Lock()
+	wgDev := a.wgDev
+	var ipcBuf strings.Builder
+	for _, info := range infos {
+		if info.ID == "" || info.ID == a.cfg.NodeID {
 			continue
 		}
-		laddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", pm.LocalPort))
-		if err != nil {
-			return nil, fmt.Errorf("resolve local port %d for peer %s: %w", pm.LocalPort, pm.PeerID, err)
+		ps, ok := a.peers[info.ID]
+		if !ok {
+			ps = &peerState{id: info.ID, mode: "RELAY"}
+			a.peers[info.ID] = ps
 		}
-		lconn, err := net.ListenUDP("udp", laddr)
-		if err != nil {
-			return nil, fmt.Errorf("listen local port %d for peer %s: %w", pm.LocalPort, pm.PeerID, err)
+		ps.wgPubKey = info.WGPubKey
+		ps.virtualIP = info.VirtualIP
+		if info.Endpoint != "" {
+			if addr, err := net.ResolveUDPAddr("udp", info.Endpoint); err == nil {
+				ps.mu.Lock()
+				ps.remoteSTUN = addr
+				ps.mu.Unlock()
+			}
 		}
-		a.peers[pm.PeerID] = &peerState{
-			id:        pm.PeerID,
-			localPort: pm.LocalPort,
-			localConn: lconn,
-			mode:      "RELAY",
+		if info.WGPubKey != "" && info.VirtualIP != "" {
+			_ = a.bind.RegisterPeer(info.ID, info.VirtualIP)
+			if pubHex, err := wgkey.Base64ToHex(info.WGPubKey); err == nil {
+				fmt.Fprintf(&ipcBuf, "public_key=%s\nendpoint=%s:51820\nallowed_ip=%s/32\npersistent_keepalive_interval=25\n",
+					pubHex, info.VirtualIP, info.VirtualIP)
+			}
 		}
-		log.Printf("[BRIDGE] peer=%s WG Endpoint=127.0.0.1:%d -> local WG=127.0.0.1:%d",
-			pm.PeerID, pm.LocalPort, cfg.WGListenPort)
 	}
+	a.mu.Unlock()
 
-	return a, nil
+	if wgDev != nil && ipcBuf.Len() > 0 {
+		if err := wgDev.IpcSet(ipcBuf.String()); err != nil {
+			log.Printf("[WG] IpcSet peers error: %v", err)
+		}
+	}
 }
 
 func (a *Agent) wsURL(path string, query url.Values) (string, error) {
@@ -204,24 +305,17 @@ func (a *Agent) wsURL(path string, query url.Values) (string, error) {
 }
 
 func (a *Agent) tlsConfig() *tls.Config {
-	return &tls.Config{
-		InsecureSkipVerify: a.cfg.InsecureSkipVerify,
-	}
+	return &tls.Config{InsecureSkipVerify: a.cfg.InsecureSkipVerify}
 }
 
 func (a *Agent) Run() {
 	go a.readExternalUDP()
-	for _, p := range a.peers {
-		go a.readLocalWG(p)
-	}
 	go a.stunLoop()
 	go a.punchLoop()
 	go a.relayLoop()
 	a.signalLoop()
 }
 
-// readExternalUDP demultiplexes incoming STUN responses and obfuscated P2P packets
-// sharing the exact same external UDP socket.
 func (a *Agent) readExternalUDP() {
 	buf := make([]byte, 65535)
 	for {
@@ -231,48 +325,51 @@ func (a *Agent) readExternalUDP() {
 			return
 		}
 		pkt := buf[:n]
-
 		if stun.IsSTUNPacket(pkt) {
 			a.handleSTUNResponse(pkt)
 			continue
 		}
-
 		pktType, payload, err := a.cipher.Open(pkt)
 		if err != nil {
-			// Silently drop unknown/unauthenticated/malformed packets.
 			continue
 		}
-
 		switch pktType {
 		case obfs.PacketProbe:
 			_, senderID, err := proto.DecodeProbe(payload)
 			if err != nil {
 				continue
 			}
-			if ps := a.peers[senderID]; ps != nil {
+			a.mu.RLock()
+			ps := a.peers[senderID]
+			a.mu.RUnlock()
+			if ps != nil {
 				ps.recordDirect(raddr)
 				if pong, err := a.cipher.Seal(obfs.PacketPong, proto.EncodeProbe(a.probeSeq.Add(1), a.cfg.NodeID)); err == nil {
 					_, _ = a.udpConn.WriteToUDP(pong, raddr)
 				}
 			}
-
 		case obfs.PacketPong:
 			_, senderID, err := proto.DecodeProbe(payload)
 			if err != nil {
 				continue
 			}
-			if ps := a.peers[senderID]; ps != nil {
+			a.mu.RLock()
+			ps := a.peers[senderID]
+			a.mu.RUnlock()
+			if ps != nil {
 				ps.recordDirect(raddr)
 			}
-
 		case obfs.PacketWGData:
 			srcID, _, wgPayload, err := proto.DecodeRelayFrame(payload)
 			if err != nil {
 				continue
 			}
-			if ps := a.peers[srcID]; ps != nil {
+			a.mu.RLock()
+			ps := a.peers[srcID]
+			a.mu.RUnlock()
+			if ps != nil {
 				ps.recordDirect(raddr)
-				a.deliverToLocalWG(ps, wgPayload)
+				a.bind.Inject(srcID, wgPayload)
 			}
 		}
 	}
@@ -326,7 +423,7 @@ func (a *Agent) stunLoop() {
 			sig := a.sigConn
 			a.mu.Unlock()
 			if changed {
-				log.Printf("[STUN] public endpoint discovered: %s", ep)
+				log.Printf("[STUN] public endpoint: %s", ep)
 				if sig != nil {
 					_ = sig.WriteJSON(proto.SignalMessage{
 						Type:     proto.MsgSTUNUpdate,
@@ -339,68 +436,13 @@ func (a *Agent) stunLoop() {
 	}
 }
 
-// readLocalWG receives standard WireGuard UDP packets from the official local client,
-// encrypts/obfuscates them, and sends them either DIRECT via P2P UDP or via WSS Relay.
-func (a *Agent) readLocalWG(ps *peerState) {
-	buf := make([]byte, 65535)
-	for {
-		n, srcAddr, err := ps.localConn.ReadFromUDP(buf)
-		if err != nil {
-			log.Printf("[BRIDGE] peer=%s local read error: %v", ps.id, err)
-			return
-		}
-		ps.mu.Lock()
-		ps.wgPeerAddr = srcAddr
-		ps.mu.Unlock()
-
-		// Wrap raw WG payload with srcID/dstID inside the encrypted envelope.
-		inner, err := proto.EncodeRelayFrame(a.cfg.NodeID, ps.id, buf[:n])
-		if err != nil {
-			continue
-		}
-		obfsPkt, err := a.cipher.Seal(obfs.PacketWGData, inner)
-		if err != nil {
-			continue
-		}
-
-		if directAddr := ps.getDirectAddr(); directAddr != nil {
-			if _, err := a.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
-				continue
-			}
-		}
-
-		// Fallback to WSS relay on the same HTTPS 443 server port.
-		a.sendRelay(ps.id, obfsPkt)
-	}
-}
-
-func (a *Agent) deliverToLocalWG(ps *peerState, wgPayload []byte) {
-	_, _ = ps.localConn.WriteToUDP(wgPayload, a.wgLocalDst)
-}
-
-func (a *Agent) sendRelay(dstID string, obfsPkt []byte) {
-	a.mu.RLock()
-	rc := a.relayConn
-	a.mu.RUnlock()
-	if rc == nil {
-		return
-	}
-	frame, err := proto.EncodeRelayFrame(a.cfg.NodeID, dstID, obfsPkt)
-	if err != nil {
-		return
-	}
-	_ = rc.WriteMessage(ws.OpBinary, frame)
-}
-
 func (a *Agent) sendPunchProbe(ps *peerState, addr *net.UDPAddr) {
 	if addr == nil {
 		return
 	}
-	probe, err := a.cipher.Seal(obfs.PacketProbe, proto.EncodeProbe(a.probeSeq.Add(1), a.cfg.NodeID))
-	if err != nil {
-		return
+	if probe, err := a.cipher.Seal(obfs.PacketProbe, proto.EncodeProbe(a.probeSeq.Add(1), a.cfg.NodeID)); err == nil {
+		_, _ = a.udpConn.WriteToUDP(probe, addr)
 	}
-	_, _ = a.udpConn.WriteToUDP(probe, addr)
 }
 
 func (a *Agent) punchLoop() {
@@ -408,7 +450,15 @@ func (a *Agent) punchLoop() {
 	defer ticker.Stop()
 
 	for range ticker.C {
+		a.mu.RLock()
+		snapshot := make([]*peerState, 0, len(a.peers))
 		for _, ps := range a.peers {
+			snapshot = append(snapshot, ps)
+		}
+		sig := a.sigConn
+		a.mu.RUnlock()
+
+		for _, ps := range snapshot {
 			ps.checkFallback()
 			ps.mu.RLock()
 			remoteSTUN := ps.remoteSTUN
@@ -417,21 +467,12 @@ func (a *Agent) punchLoop() {
 			ps.mu.RUnlock()
 
 			if isDirect && directAddr != nil {
-				// Keep NAT pinhole alive with encrypted probes.
 				a.sendPunchProbe(ps, directAddr)
 				continue
 			}
-
 			if remoteSTUN != nil {
-				// Ask server to trigger simultaneous punch on peer, then burst probes.
-				a.mu.RLock()
-				sig := a.sigConn
-				a.mu.RUnlock()
 				if sig != nil {
-					_ = sig.WriteJSON(proto.SignalMessage{
-						Type:     proto.MsgPunch,
-						TargetID: ps.id,
-					})
+					_ = sig.WriteJSON(proto.SignalMessage{Type: proto.MsgPunch, TargetID: ps.id})
 				}
 				go func(p *peerState, target *net.UDPAddr) {
 					for i := 0; i < 4; i++ {
@@ -467,14 +508,14 @@ func (a *Agent) signalLoop() {
 			a.mu.Unlock()
 		}
 
-		err = conn.WriteJSON(proto.SignalMessage{
+		if err := conn.WriteJSON(proto.SignalMessage{
 			Type:     proto.MsgRegister,
 			Network:  a.cfg.Network,
 			NodeID:   a.cfg.NodeID,
 			Token:    a.cfg.Token,
 			Endpoint: ep,
-		})
-		if err != nil {
+			WGPubKey: a.keys.PublicKeyBase64,
+		}); err != nil {
 			_ = conn.Close()
 			time.Sleep(3 * time.Second)
 			continue
@@ -483,7 +524,7 @@ func (a *Agent) signalLoop() {
 		a.mu.Lock()
 		a.sigConn = conn
 		a.mu.Unlock()
-		log.Printf("[SIGNAL] connected to %s as %s/%s (ep=%s)", sigURL, a.cfg.Network, a.cfg.NodeID, ep)
+		log.Printf("[SIGNAL] connected as %s/%s (ep=%s)", a.cfg.Network, a.cfg.NodeID, ep)
 
 		done := make(chan struct{})
 		go func() {
@@ -516,18 +557,19 @@ func (a *Agent) signalLoop() {
 			switch msg.Type {
 			case proto.MsgError:
 				log.Printf("[SIGNAL] server error: %s", msg.Error)
-			case proto.MsgPeers:
-				for _, info := range msg.Peers {
-					if ps := a.peers[info.ID]; ps != nil && info.Endpoint != "" {
-						if addr, err := net.ResolveUDPAddr("udp", info.Endpoint); err == nil {
-							ps.mu.Lock()
-							ps.remoteSTUN = addr
-							ps.mu.Unlock()
-						}
+			case proto.MsgWelcome:
+				if msg.VirtualIP != "" {
+					if err := a.ensureWireGuardUp(msg.VirtualIP, msg.Subnet); err != nil {
+						log.Printf("[WG] init error: %v", err)
 					}
 				}
+			case proto.MsgPeers:
+				a.syncPeers(msg.Peers)
 			case proto.MsgPunch:
-				if ps := a.peers[msg.FromID]; ps != nil && msg.Endpoint != "" {
+				a.mu.RLock()
+				ps := a.peers[msg.FromID]
+				a.mu.RUnlock()
+				if ps != nil && msg.Endpoint != "" {
 					if addr, err := net.ResolveUDPAddr("udp", msg.Endpoint); err == nil {
 						ps.mu.Lock()
 						ps.remoteSTUN = addr
@@ -577,7 +619,7 @@ func (a *Agent) relayLoop() {
 		a.mu.Lock()
 		a.relayConn = conn
 		a.mu.Unlock()
-		log.Printf("[RELAY] connected to %s", relayURL)
+		log.Printf("[RELAY] connected")
 
 		done := make(chan struct{})
 		go func() {
@@ -615,9 +657,7 @@ func (a *Agent) relayLoop() {
 			if err != nil {
 				continue
 			}
-			if ps := a.peers[srcID]; ps != nil {
-				a.deliverToLocalWG(ps, wgPayload)
-			}
+			a.bind.Inject(srcID, wgPayload)
 		}
 
 		close(done)
@@ -648,6 +688,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("init agent: %v", err)
 	}
-	log.Printf("p2p-wg-https agent started (node=%s network=%s server=%s)", cfg.NodeID, cfg.Network, cfg.ServerURL)
+	log.Printf("p2p-wg-https embedded WireGuard agent started (node=%s network=%s server=%s)", cfg.NodeID, cfg.Network, cfg.ServerURL)
 	agent.Run()
 }

@@ -19,22 +19,27 @@ const (
 
 // PeerInfo describes a connected node in the same network namespace.
 type PeerInfo struct {
-	ID       string `json:"id"`
-	Endpoint string `json:"endpoint,omitempty"` // Public IP:Port discovered via public STUN
-	Online   bool   `json:"online"`
+	ID        string `json:"id"`
+	Endpoint  string `json:"endpoint,omitempty"`   // Public IP:Port discovered via public STUN
+	WGPubKey  string `json:"wg_pubkey,omitempty"`  // Base64 WireGuard public key
+	VirtualIP string `json:"virtual_ip,omitempty"` // Assigned VPN IP (e.g. 10.10.0.2)
+	Online    bool   `json:"online"`
 }
 
 // SignalMessage is the JSON envelope used on /ws/signal.
 type SignalMessage struct {
-	Type     string     `json:"type"`
-	Network  string     `json:"network,omitempty"`
-	NodeID   string     `json:"node_id,omitempty"`
-	Token    string     `json:"token,omitempty"`
-	TargetID string     `json:"target_id,omitempty"`
-	FromID   string     `json:"from_id,omitempty"`
-	Endpoint string     `json:"endpoint,omitempty"`
-	Peers    []PeerInfo `json:"peers,omitempty"`
-	Error    string     `json:"error,omitempty"`
+	Type      string     `json:"type"`
+	Network   string     `json:"network,omitempty"`
+	NodeID    string     `json:"node_id,omitempty"`
+	Token     string     `json:"token,omitempty"`
+	TargetID  string     `json:"target_id,omitempty"`
+	FromID    string     `json:"from_id,omitempty"`
+	Endpoint  string     `json:"endpoint,omitempty"`
+	WGPubKey  string     `json:"wg_pubkey,omitempty"`
+	VirtualIP string     `json:"virtual_ip,omitempty"`
+	Subnet    string     `json:"subnet,omitempty"` // e.g. 10.10.0.0/24
+	Peers     []PeerInfo `json:"peers,omitempty"`
+	Error     string     `json:"error,omitempty"`
 }
 
 // Relay frame binary layout on wss://<server>/ws/relay:

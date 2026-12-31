@@ -1,9 +1,11 @@
 package com.p2pwg.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.widget.Button
@@ -24,14 +26,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etNodeId: EditText
     private lateinit var etToken: EditText
     private lateinit var etPsk: EditText
-    private lateinit var etPeerId: EditText
-    private lateinit var etLocalPort: EditText
-    private lateinit var etWgPort: EditText
     private lateinit var btnToggle: Button
     private lateinit var tvStatus: TextView
     private lateinit var tvLogs: TextView
 
     private val logs = LinkedList<String>()
+    private val vpnPermReq = 200
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,9 +42,6 @@ class MainActivity : AppCompatActivity() {
         etNodeId = findViewById(R.id.etNodeId)
         etToken = findViewById(R.id.etToken)
         etPsk = findViewById(R.id.etPsk)
-        etPeerId = findViewById(R.id.etPeerId)
-        etLocalPort = findViewById(R.id.etLocalPort)
-        etWgPort = findViewById(R.id.etWgPort)
         btnToggle = findViewById(R.id.btnToggle)
         tvStatus = findViewById(R.id.tvStatus)
         tvLogs = findViewById(R.id.tvLogs)
@@ -53,7 +50,7 @@ class MainActivity : AppCompatActivity() {
         loadPrefs()
         refreshButton()
 
-        P2PForegroundService.onLogCallback = { line ->
+        P2PVpnService.onLogCallback = { line ->
             runOnUiThread {
                 logs.addFirst(line)
                 while (logs.size > 40) logs.removeLast()
@@ -63,25 +60,42 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnToggle.setOnClickListener {
-            if (Mobile.isRunning()) {
-                val stopIntent = Intent(this, P2PForegroundService::class.java).apply {
-                    action = P2PForegroundService.ACTION_STOP
+            if (isRunning()) {
+                val stopIntent = Intent(this, P2PVpnService::class.java).apply {
+                    action = P2PVpnService.ACTION_STOP
                 }
                 startService(stopIntent)
-                tvStatus.text = "状态：已停止"
-                btnToggle.text = "启动代理"
+                tvStatus.text = "状态：已断开"
+                btnToggle.text = "连接 VPN"
             } else {
                 savePrefs()
-                val cfgJson = buildConfigJson()
-                val startIntent = Intent(this, P2PForegroundService::class.java).apply {
-                    action = P2PForegroundService.ACTION_START
-                    putExtra(P2PForegroundService.EXTRA_CONFIG_JSON, cfgJson)
+                val prep = VpnService.prepare(this)
+                if (prep != null) {
+                    startActivityForResult(prep, vpnPermReq)
+                } else {
+                    startVpnService()
                 }
-                ContextCompat.startForegroundService(this, startIntent)
-                tvStatus.text = "状态：正在启动..."
-                btnToggle.text = "停止代理"
             }
         }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == vpnPermReq && resultCode == Activity.RESULT_OK) {
+            startVpnService()
+        }
+    }
+
+    private fun startVpnService() {
+        val cfgJson = buildConfigJson()
+        val startIntent = Intent(this, P2PVpnService::class.java).apply {
+            action = P2PVpnService.ACTION_START
+            putExtra(P2PVpnService.EXTRA_CONFIG_JSON, cfgJson)
+        }
+        ContextCompat.startForegroundService(this, startIntent)
+        tvStatus.text = "状态：正在连接..."
+        btnToggle.text = "断开 VPN"
     }
 
     override fun onResume() {
@@ -89,21 +103,21 @@ class MainActivity : AppCompatActivity() {
         refreshButton()
     }
 
-    private fun refreshButton() {
-        val running = try {
+    private fun isRunning(): Boolean {
+        return try {
             Mobile.isRunning()
         } catch (_: Throwable) {
             false
         }
-        btnToggle.text = if (running) "停止代理" else "启动代理"
-        tvStatus.text = if (running) "状态：运行中" else "状态：未运行"
+    }
+
+    private fun refreshButton() {
+        val running = isRunning()
+        btnToggle.text = if (running) "断开 VPN" else "连接 VPN"
+        tvStatus.text = if (running) "状态：已连接" else "状态：未连接"
     }
 
     private fun buildConfigJson(): String {
-        val peer = JSONObject().apply {
-            put("peer_id", etPeerId.text.toString().trim())
-            put("local_port", etLocalPort.text.toString().trim().toIntOrNull() ?: 40001)
-        }
         val stunServers = JSONArray().apply {
             put("stun.cloudflare.com:3478")
             put("stun.l.google.com:19302")
@@ -115,9 +129,7 @@ class MainActivity : AppCompatActivity() {
             put("node_id", etNodeId.text.toString().trim())
             put("token", etToken.text.toString().trim())
             put("obfs_psk", etPsk.text.toString().trim())
-            put("wg_listen_port", etWgPort.text.toString().trim().toIntOrNull() ?: 51820)
             put("stun_servers", stunServers)
-            put("peers", JSONArray().put(peer))
         }.toString()
     }
 
@@ -128,9 +140,6 @@ class MainActivity : AppCompatActivity() {
             .putString("node_id", etNodeId.text.toString().trim())
             .putString("token", etToken.text.toString().trim())
             .putString("obfs_psk", etPsk.text.toString().trim())
-            .putString("peer_id", etPeerId.text.toString().trim())
-            .putString("local_port", etLocalPort.text.toString().trim())
-            .putString("wg_port", etWgPort.text.toString().trim())
             .apply()
     }
 
@@ -141,9 +150,6 @@ class MainActivity : AppCompatActivity() {
         etNodeId.setText(p.getString("node_id", "android-1"))
         etToken.setText(p.getString("token", ""))
         etPsk.setText(p.getString("obfs_psk", ""))
-        etPeerId.setText(p.getString("peer_id", "node-a"))
-        etLocalPort.setText(p.getString("local_port", "40001"))
-        etWgPort.setText(p.getString("wg_port", "51820"))
     }
 
     private fun requestNotifPermission() {

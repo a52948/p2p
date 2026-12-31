@@ -4,18 +4,12 @@
   "node_id": "node-b",
   "token": "change-me-shared-auth-token",
   "obfs_psk": "change-me-strong-obfuscation-psk",
-  "wg_listen_port": 51820,
+  "tun_name": "p2pwg0",
   "udp_bind_addr": "0.0.0.0:0",
   "stun_servers": [
     "stun.cloudflare.com:3478",
     "stun.l.google.com:19302",
     "stun.miwifi.com:3478"
-  ],
-  "peers": [
-    {
-      "peer_id": "node-a",
-      "local_port": 40001
-    }
   ],
   "insecure_skip_verify": false
 }

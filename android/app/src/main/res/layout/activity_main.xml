@@ -13,7 +13,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="P2P WG Agent"
+            android:text="P2P WG VPN"
             android:textSize="22sp"
             android:textStyle="bold"
             android:paddingBottom="4dp" />
@@ -21,7 +21,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="在官方 WireGuard App 中将 Peer Endpoint 设为 127.0.0.1:本地端口，并在「排除的应用」中勾选本应用。"
+            android:text="已内嵌 WireGuard，无需另装官方 App。连接后自动分配虚拟 IP（10.10.0.x）并同步密钥。"
             android:textSize="13sp"
             android:paddingBottom="12dp" />
 
@@ -63,50 +63,19 @@
             android:inputType="textPassword"
             android:singleLine="true" />
 
-        <EditText
-            android:id="@+id/etPeerId"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="对端 Peer ID (如 node-a)"
-            android:singleLine="true" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-
-            <EditText
-                android:id="@+id/etLocalPort"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="本地代理端口 (40001)"
-                android:inputType="number"
-                android:singleLine="true" />
-
-            <EditText
-                android:id="@+id/etWgPort"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="WG ListenPort (51820)"
-                android:inputType="number"
-                android:singleLine="true" />
-        </LinearLayout>
-
         <Button
             android:id="@+id/btnToggle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="启动代理" />
+            android:text="连接 VPN" />
 
         <TextView
             android:id="@+id/tvStatus"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="状态：未运行"
+            android:text="状态：未连接"
             android:textStyle="bold" />
 
         <TextView

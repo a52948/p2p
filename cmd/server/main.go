@@ -5,8 +5,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -20,17 +22,27 @@ import (
 //go:embed admin.html
 var adminHTML []byte
 
+const defaultSubnet = "10.10.0.0/24"
+
 type ServerConfig struct {
-	Addr     string `json:"addr"`
-	CertFile string `json:"cert_file"`
-	KeyFile  string `json:"key_file"`
-	Token    string `json:"token"`
+	Addr      string `json:"addr"`
+	CertFile  string `json:"cert_file"`
+	KeyFile   string `json:"key_file"`
+	Token     string `json:"token"`
+	StateFile string `json:"state_file"`
+}
+
+type PersistedState struct {
+	Subnets map[string]string            `json:"subnets"`
+	IPAlloc map[string]map[string]string `json:"ip_alloc"`
 }
 
 type signalClient struct {
 	network     string
 	nodeID      string
 	endpoint    string
+	wgPubKey    string
+	virtualIP   string
 	connectedAt time.Time
 	conn        *ws.Conn
 }
@@ -45,28 +57,162 @@ type relayClient struct {
 type NodeStatus struct {
 	Network      string `json:"network"`
 	NodeID       string `json:"node_id"`
+	VirtualIP    string `json:"virtual_ip,omitempty"`
+	WGPubKey     string `json:"wg_pubkey,omitempty"`
 	Endpoint     string `json:"endpoint,omitempty"`
 	SignalOnline bool   `json:"signal_online"`
 	RelayOnline  bool   `json:"relay_online"`
 	ConnectedAt  string `json:"connected_at,omitempty"`
 }
 
+type NetworkSummary struct {
+	Network     string `json:"network"`
+	Subnet      string `json:"subnet"`
+	OnlineNodes int    `json:"online_nodes"`
+	Custom      bool   `json:"custom"`
+}
+
 type Hub struct {
 	token     string
+	stateFile string
 	startedAt time.Time
 
 	mu      sync.RWMutex
 	signals map[string]map[string]*signalClient // network -> nodeID -> client
 	relays  map[string]map[string]*relayClient  // network -> nodeID -> client
+	subnets map[string]string                   // network -> CIDR
+	ipAlloc map[string]map[string]string        // network -> nodeID -> virtualIP
 }
 
-func NewHub(token string) *Hub {
-	return &Hub{
+func NewHub(token, stateFile string) *Hub {
+	h := &Hub{
 		token:     token,
+		stateFile: stateFile,
 		startedAt: time.Now(),
 		signals:   make(map[string]map[string]*signalClient),
 		relays:    make(map[string]map[string]*relayClient),
+		subnets:   make(map[string]string),
+		ipAlloc:   make(map[string]map[string]string),
 	}
+	h.loadState()
+	return h
+}
+
+func (h *Hub) loadState() {
+	if h.stateFile == "" {
+		return
+	}
+	b, err := os.ReadFile(h.stateFile)
+	if err != nil {
+		return
+	}
+	var st PersistedState
+	if err := json.Unmarshal(b, &st); err != nil {
+		log.Printf("[STATE] parse %s failed: %v", h.stateFile, err)
+		return
+	}
+	if st.Subnets != nil {
+		h.subnets = st.Subnets
+	}
+	if st.IPAlloc != nil {
+		h.ipAlloc = st.IPAlloc
+	}
+	log.Printf("[STATE] loaded %d custom network subnets from %s", len(h.subnets), h.stateFile)
+}
+
+func (h *Hub) saveStateLocked() {
+	if h.stateFile == "" {
+		return
+	}
+	st := PersistedState{
+		Subnets: h.subnets,
+		IPAlloc: h.ipAlloc,
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(h.stateFile, b, 0600); err != nil {
+		log.Printf("[STATE] write %s failed: %v", h.stateFile, err)
+	}
+}
+
+func validateIPv4Subnet(cidr string) (netip.Prefix, error) {
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("无效的网段格式，请使用 CIDR（如 10.88.0.0/24）")
+	}
+	pfx = pfx.Masked()
+	if !pfx.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("目前仅支持 IPv4 网段")
+	}
+	if pfx.Bits() < 8 || pfx.Bits() > 30 {
+		return netip.Prefix{}, fmt.Errorf("前缀长度需在 /8 到 /30 之间")
+	}
+	return pfx, nil
+}
+
+func (h *Hub) subnetForLocked(network string) string {
+	if cidr, ok := h.subnets[network]; ok && cidr != "" {
+		return cidr
+	}
+	return defaultSubnet
+}
+
+// allocateIPLocked assigns a sticky IP within the network's configured IPv4 CIDR.
+// Skips network address (.0) and reserves .1 as conceptual gateway, starting from .2.
+func (h *Hub) allocateIPLocked(network, nodeID string) (string, string) {
+	cidr := h.subnetForLocked(network)
+	pfx, err := validateIPv4Subnet(cidr)
+	if err != nil {
+		cidr = defaultSubnet
+		pfx = netip.MustParsePrefix(defaultSubnet)
+	}
+
+	if h.ipAlloc[network] == nil {
+		h.ipAlloc[network] = make(map[string]string)
+	}
+	if ipStr, ok := h.ipAlloc[network][nodeID]; ok {
+		if ipAddr, err := netip.ParseAddr(ipStr); err == nil && pfx.Contains(ipAddr) {
+			return ipStr, pfx.String()
+		}
+	}
+
+	used := make(map[netip.Addr]bool, len(h.ipAlloc[network]))
+	for _, s := range h.ipAlloc[network] {
+		if a, err := netip.ParseAddr(s); err == nil && pfx.Contains(a) {
+			used[a] = true
+		}
+	}
+
+	// Start from network+2 (skip network addr and .1); for tiny /30 use network+1.
+	startOffset := 2
+	if pfx.Bits() >= 30 {
+		startOffset = 1
+	}
+	cand := pfx.Addr()
+	for i := 0; i < startOffset; i++ {
+		cand = cand.Next()
+	}
+
+	for pfx.Contains(cand) {
+		next := cand.Next()
+		// Stop before broadcast address.
+		if !pfx.Contains(next) {
+			break
+		}
+		if !used[cand] {
+			ipStr := cand.String()
+			h.ipAlloc[network][nodeID] = ipStr
+			h.saveStateLocked()
+			return ipStr, pfx.String()
+		}
+		cand = next
+	}
+
+	// Fallback if pool exhausted.
+	ipStr := pfx.Addr().Next().String()
+	return ipStr, pfx.String()
 }
 
 func (h *Hub) authOK(provided string) bool {
@@ -104,6 +250,134 @@ func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Hub) listNetworksLocked() []NetworkSummary {
+	all := make(map[string]*NetworkSummary)
+	for netName, cidr := range h.subnets {
+		all[netName] = &NetworkSummary{
+			Network: netName,
+			Subnet:  cidr,
+			Custom:  true,
+		}
+	}
+	for netName, m := range h.signals {
+		ns, ok := all[netName]
+		if !ok {
+			ns = &NetworkSummary{
+				Network: netName,
+				Subnet:  defaultSubnet,
+				Custom:  false,
+			}
+			all[netName] = ns
+		}
+		ns.OnlineNodes = len(m)
+	}
+	out := make([]NetworkSummary, 0, len(all))
+	for _, ns := range all {
+		out = append(out, *ns)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Network < out[j].Network
+	})
+	return out
+}
+
+func (h *Hub) handleNetworks(w http.ResponseWriter, r *http.Request) {
+	if !h.authOK(extractToken(r)) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		h.mu.RLock()
+		nets := h.listNetworksLocked()
+		h.mu.RUnlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"networks": nets})
+
+	case http.MethodPost:
+		var req struct {
+			Network string `json:"network"`
+			Subnet  string `json:"subnet"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		netName := strings.TrimSpace(req.Network)
+		if netName == "" {
+			http.Error(w, "network name is required", http.StatusBadRequest)
+			return
+		}
+		pfx, err := validateIPv4Subnet(req.Subnet)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		newCIDR := pfx.String()
+
+		var toClose []*ws.Conn
+		h.mu.Lock()
+		oldCIDR := h.subnetForLocked(netName)
+		h.subnets[netName] = newCIDR
+		if oldCIDR != newCIDR {
+			delete(h.ipAlloc, netName)
+			if m := h.signals[netName]; m != nil {
+				for _, sc := range m {
+					toClose = append(toClose, sc.conn)
+				}
+				delete(h.signals, netName)
+			}
+			if m := h.relays[netName]; m != nil {
+				for _, rc := range m {
+					toClose = append(toClose, rc.conn)
+				}
+				delete(h.relays, netName)
+			}
+		}
+		h.saveStateLocked()
+		h.mu.Unlock()
+
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+		log.Printf("[ADMIN] set subnet %s -> %s (reconnected=%d)", netName, newCIDR, len(toClose))
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": netName, "subnet": newCIDR})
+
+	case http.MethodDelete:
+		netName := strings.TrimSpace(r.URL.Query().Get("network"))
+		if netName == "" {
+			http.Error(w, "missing network", http.StatusBadRequest)
+			return
+		}
+		var toClose []*ws.Conn
+		h.mu.Lock()
+		delete(h.subnets, netName)
+		delete(h.ipAlloc, netName)
+		if m := h.signals[netName]; m != nil {
+			for _, sc := range m {
+				toClose = append(toClose, sc.conn)
+			}
+			delete(h.signals, netName)
+		}
+		h.saveStateLocked()
+		h.mu.Unlock()
+
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+		log.Printf("[ADMIN] deleted custom subnet for %s (reverted to %s)", netName, defaultSubnet)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 func (h *Hub) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if !h.authOK(extractToken(r)) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -112,16 +386,18 @@ func (h *Hub) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.RLock()
 	nodeMap := make(map[string]*NodeStatus)
-	networks := make(map[string]struct{})
+	networksSet := make(map[string]struct{})
 	totalRelays := 0
 
 	for netName, m := range h.signals {
-		networks[netName] = struct{}{}
+		networksSet[netName] = struct{}{}
 		for id, sc := range m {
 			key := netName + "\x00" + id
 			nodeMap[key] = &NodeStatus{
 				Network:      netName,
 				NodeID:       id,
+				VirtualIP:    sc.virtualIP,
+				WGPubKey:     sc.wgPubKey,
 				Endpoint:     sc.endpoint,
 				SignalOnline: true,
 				ConnectedAt:  sc.connectedAt.UTC().Format(time.RFC3339),
@@ -129,22 +405,28 @@ func (h *Hub) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for netName, m := range h.relays {
-		networks[netName] = struct{}{}
+		networksSet[netName] = struct{}{}
 		for id, rc := range m {
 			totalRelays++
 			key := netName + "\x00" + id
 			if ns, ok := nodeMap[key]; ok {
 				ns.RelayOnline = true
 			} else {
+				vip := ""
+				if h.ipAlloc[netName] != nil {
+					vip = h.ipAlloc[netName][id]
+				}
 				nodeMap[key] = &NodeStatus{
 					Network:     netName,
 					NodeID:      id,
+					VirtualIP:   vip,
 					RelayOnline: true,
 					ConnectedAt: rc.connectedAt.UTC().Format(time.RFC3339),
 				}
 			}
 		}
 	}
+	nets := h.listNetworksLocked()
 	h.mu.RUnlock()
 
 	nodes := make([]NodeStatus, 0, len(nodeMap))
@@ -162,8 +444,10 @@ func (h *Hub) handleStatus(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"uptime_seconds": int64(time.Since(h.startedAt).Seconds()),
 		"total_nodes":    len(nodes),
-		"total_networks": len(networks),
+		"total_networks": len(networksSet),
 		"total_relays":   totalRelays,
+		"default_subnet": defaultSubnet,
+		"networks":       nets,
 		"nodes":          nodes,
 	})
 }
@@ -221,10 +505,14 @@ func (h *Hub) handleListPeers(w http.ResponseWriter, r *http.Request) {
 	if network == "" {
 		network = "default"
 	}
+	h.mu.RLock()
+	subnet := h.subnetForLocked(network)
+	h.mu.RUnlock()
 	peers := h.snapshotPeers(network)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"network": network,
+		"subnet":  subnet,
 		"peers":   peers,
 	})
 }
@@ -236,9 +524,11 @@ func (h *Hub) snapshotPeers(network string) []proto.PeerInfo {
 	out := make([]proto.PeerInfo, 0, len(netMap))
 	for _, c := range netMap {
 		out = append(out, proto.PeerInfo{
-			ID:       c.nodeID,
-			Endpoint: c.endpoint,
-			Online:   true,
+			ID:        c.nodeID,
+			Endpoint:  c.endpoint,
+			WGPubKey:  c.wgPubKey,
+			VirtualIP: c.virtualIP,
+			Online:    true,
 		})
 	}
 	return out
@@ -247,14 +537,17 @@ func (h *Hub) snapshotPeers(network string) []proto.PeerInfo {
 func (h *Hub) broadcastPeers(network string) {
 	h.mu.RLock()
 	netMap := h.signals[network]
+	subnet := h.subnetForLocked(network)
 	clients := make([]*signalClient, 0, len(netMap))
 	peers := make([]proto.PeerInfo, 0, len(netMap))
 	for _, c := range netMap {
 		clients = append(clients, c)
 		peers = append(peers, proto.PeerInfo{
-			ID:       c.nodeID,
-			Endpoint: c.endpoint,
-			Online:   true,
+			ID:        c.nodeID,
+			Endpoint:  c.endpoint,
+			WGPubKey:  c.wgPubKey,
+			VirtualIP: c.virtualIP,
+			Online:    true,
 		})
 	}
 	h.mu.RUnlock()
@@ -262,6 +555,7 @@ func (h *Hub) broadcastPeers(network string) {
 	msg := proto.SignalMessage{
 		Type:    proto.MsgPeers,
 		Network: network,
+		Subnet:  subnet,
 		Peers:   peers,
 	}
 	for _, c := range clients {
@@ -301,15 +595,17 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		network = "default"
 	}
 
+	h.mu.Lock()
+	vip, subnet := h.allocateIPLocked(network, reg.NodeID)
 	sc := &signalClient{
 		network:     network,
 		nodeID:      reg.NodeID,
 		endpoint:    reg.Endpoint,
+		wgPubKey:    reg.WGPubKey,
+		virtualIP:   vip,
 		connectedAt: time.Now(),
 		conn:        conn,
 	}
-
-	h.mu.Lock()
 	if h.signals[network] == nil {
 		h.signals[network] = make(map[string]*signalClient)
 	}
@@ -319,11 +615,13 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	h.signals[network][sc.nodeID] = sc
 	h.mu.Unlock()
 
-	log.Printf("[SIGNAL] + %s/%s endpoint=%s", network, sc.nodeID, sc.endpoint)
+	log.Printf("[SIGNAL] + %s/%s vip=%s subnet=%s endpoint=%s", network, sc.nodeID, sc.virtualIP, subnet, sc.endpoint)
 	_ = conn.WriteJSON(proto.SignalMessage{
-		Type:    proto.MsgWelcome,
-		Network: network,
-		NodeID:  sc.nodeID,
+		Type:      proto.MsgWelcome,
+		Network:   network,
+		NodeID:    sc.nodeID,
+		VirtualIP: sc.virtualIP,
+		Subnet:    subnet,
 	})
 	h.broadcastPeers(network)
 
@@ -468,13 +766,15 @@ func main() {
 	certFile := flag.String("cert", "", "TLS certificate file (omit when behind Nginx/Caddy)")
 	keyFile := flag.String("key", "", "TLS private key file (omit when behind Nginx/Caddy)")
 	token := flag.String("token", "", "shared authentication token for nodes and admin UI")
+	stateFile := flag.String("state", "networks-state.json", "path to persist per-network custom subnets and sticky IPs")
 	flag.Parse()
 
 	cfg := ServerConfig{
-		Addr:     *addr,
-		CertFile: *certFile,
-		KeyFile:  *keyFile,
-		Token:    *token,
+		Addr:      *addr,
+		CertFile:  *certFile,
+		KeyFile:   *keyFile,
+		Token:     *token,
+		StateFile: *stateFile,
 	}
 	if *cfgPath != "" {
 		if err := loadConfig(*cfgPath, &cfg); err != nil {
@@ -482,12 +782,13 @@ func main() {
 		}
 	}
 
-	hub := NewHub(cfg.Token)
+	hub := NewHub(cfg.Token, cfg.StateFile)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleAdminPage)
 	mux.HandleFunc("/admin", hub.handleAdminPage)
 	mux.HandleFunc("/healthz", hub.handleHealth)
 	mux.HandleFunc("/api/v1/status", hub.handleStatus)
+	mux.HandleFunc("/api/v1/networks", hub.handleNetworks)
 	mux.HandleFunc("/api/v1/kick", hub.handleKick)
 	mux.HandleFunc("/api/v1/peers", hub.handleListPeers)
 	mux.HandleFunc("/ws/signal", hub.handleSignalWS)

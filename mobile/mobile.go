@@ -10,19 +10,23 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+
 	"p2p-wg-https/internal/obfs"
+	"p2p-wg-https/internal/p2pbind"
 	"p2p-wg-https/internal/proto"
 	"p2p-wg-https/internal/stun"
+	"p2p-wg-https/internal/wgkey"
 	"p2p-wg-https/internal/ws"
 )
 
 // SocketProtector is implemented in Kotlin via VpnService.protect(fd) so outbound
-// P2P UDP and HTTPS/WSS sockets bypass the VPN tunnel and never loop.
+// P2P UDP sockets bypass the Android VPN tunnel.
 type SocketProtector interface {
-	Protect(fd int) bool
+	Protect(fd int32) bool
 }
 
 // LogSink receives live status messages for display in the Android UI.
@@ -30,27 +34,26 @@ type LogSink interface {
 	OnLog(line string)
 }
 
-type PeerMapping struct {
-	PeerID    string `json:"peer_id"`
-	LocalPort int    `json:"local_port"`
+// TunnelCallback is invoked once the server assigns a virtual IP so Kotlin can
+// call VpnService.Builder.establish() and pass the resulting fd to AttachTunFD.
+type TunnelCallback interface {
+	OnTunnelReady(virtualIP string, subnet string)
 }
 
 type Config struct {
-	ServerURL          string        `json:"server_url"`
-	Network            string        `json:"network"`
-	NodeID             string        `json:"node_id"`
-	Token              string        `json:"token"`
-	ObfsPSK            string        `json:"obfs_psk"`
-	WGListenPort       int           `json:"wg_listen_port"`
-	STUNServers        []string      `json:"stun_servers"`
-	Peers              []PeerMapping `json:"peers"`
-	InsecureSkipVerify bool          `json:"insecure_skip_verify"`
+	ServerURL          string   `json:"server_url"`
+	Network            string   `json:"network"`
+	NodeID             string   `json:"node_id"`
+	Token              string   `json:"token"`
+	ObfsPSK            string   `json:"obfs_psk"`
+	STUNServers        []string `json:"stun_servers,omitempty"`
+	InsecureSkipVerify bool     `json:"insecure_skip_verify,omitempty"`
 }
 
 type peerState struct {
 	id        string
-	localPort int
-	localConn *net.UDPConn
+	wgPubKey  string
+	virtualIP string
 
 	mu             sync.RWMutex
 	remoteSTUN     *net.UDPAddr
@@ -66,7 +69,7 @@ func (p *peerState) recordDirect(addr *net.UDPAddr, logf func(string, ...any)) {
 	p.lastDirectSeen = time.Now()
 	if p.mode != "DIRECT" {
 		p.mode = "DIRECT"
-		logf("[P2P] peer=%s mode=DIRECT addr=%s", p.id, addr.String())
+		logf("[P2P] peer=%s vip=%s mode=DIRECT addr=%s", p.id, p.virtualIP, addr.String())
 	}
 }
 
@@ -84,26 +87,33 @@ func (p *peerState) checkFallback(logf func(string, ...any)) {
 	defer p.mu.Unlock()
 	if p.mode == "DIRECT" && time.Since(p.lastDirectSeen) >= 25*time.Second {
 		p.mode = "RELAY"
-		logf("[P2P] peer=%s mode=RELAY (direct timeout)", p.id)
+		logf("[P2P] peer=%s vip=%s mode=RELAY (direct timeout)", p.id, p.virtualIP)
 	}
 }
 
 type engine struct {
-	cfg        Config
-	cipher     *obfs.Cipher
-	protector  SocketProtector
-	sink       LogSink
-	udpConn    *net.UDPConn
-	wgLocalDst *net.UDPAddr
-	peers      map[string]*peerState
+	cfg       Config
+	keys      wgkey.KeyPair
+	cipher    *obfs.Cipher
+	protector SocketProtector
+	sink      LogSink
+	tunCb     TunnelCallback
+	udpConn   *net.UDPConn
+	bind      *p2pbind.Bind
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu         sync.RWMutex
-	sigConn    *ws.Conn
-	relayConn  *ws.Conn
-	myEndpoint string
+	mu           sync.RWMutex
+	peers        map[string]*peerState
+	lastPeerList []proto.PeerInfo
+	sigConn      *ws.Conn
+	relayConn    *ws.Conn
+	myEndpoint   string
+	virtualIP    string
+	tunNotified  bool
+	wgDev        *device.Device
+	tunDev       tun.Device
 
 	stunMu   sync.Mutex
 	stunWait map[[12]byte]chan *net.UDPAddr
@@ -132,12 +142,14 @@ func protectUDP(conn *net.UDPConn, p SocketProtector) {
 		return
 	}
 	_ = raw.Control(func(fd uintptr) {
-		p.Protect(int(fd))
+		p.Protect(int32(fd))
 	})
 }
 
-// Start launches the P2P obfuscation sidecar engine using a JSON config string.
-func Start(configJSON string, protector SocketProtector, sink LogSink) error {
+// Start launches the embedded WireGuard + P2P obfuscated transport engine.
+// When the server replies with the assigned virtual IP, tunCb.OnTunnelReady is
+// called; Android then builds the VpnService TUN and calls AttachTunFD(fd).
+func Start(configJSON string, protector SocketProtector, sink LogSink, tunCb TunnelCallback) error {
 	globalMu.Lock()
 	defer globalMu.Unlock()
 
@@ -156,9 +168,6 @@ func Start(configJSON string, protector SocketProtector, sink LogSink) error {
 	if cfg.NodeID == "" || cfg.ServerURL == "" || cfg.ObfsPSK == "" {
 		return fmt.Errorf("server_url, node_id, and obfs_psk are required")
 	}
-	if cfg.WGListenPort == 0 {
-		cfg.WGListenPort = 51820
-	}
 	if len(cfg.STUNServers) == 0 {
 		cfg.STUNServers = []string{
 			"stun.cloudflare.com:3478",
@@ -167,59 +176,36 @@ func Start(configJSON string, protector SocketProtector, sink LogSink) error {
 		}
 	}
 
+	keys, err := wgkey.Generate()
+	if err != nil {
+		return err
+	}
 	c, err := obfs.NewCipher(cfg.ObfsPSK)
 	if err != nil {
 		return err
 	}
-
 	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return err
 	}
 	protectUDP(udpConn, protector)
 
-	wgDst, err := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", cfg.WGListenPort))
-	if err != nil {
-		_ = udpConn.Close()
-		return err
-	}
-
 	e := &engine{
-		cfg:        cfg,
-		cipher:     c,
-		protector:  protector,
-		sink:       sink,
-		udpConn:    udpConn,
-		wgLocalDst: wgDst,
-		peers:      make(map[string]*peerState),
-		stopCh:     make(chan struct{}),
-		stunWait:   make(map[[12]byte]chan *net.UDPAddr),
+		cfg:       cfg,
+		keys:      keys,
+		cipher:    c,
+		protector: protector,
+		sink:      sink,
+		tunCb:     tunCb,
+		udpConn:   udpConn,
+		peers:     make(map[string]*peerState),
+		stopCh:    make(chan struct{}),
+		stunWait:  make(map[[12]byte]chan *net.UDPAddr),
 	}
-
-	for _, pm := range cfg.Peers {
-		if pm.PeerID == "" || pm.LocalPort == 0 {
-			continue
-		}
-		laddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: pm.LocalPort}
-		lconn, err := net.ListenUDP("udp", laddr)
-		if err != nil {
-			e.stop()
-			return fmt.Errorf("listen 127.0.0.1:%d failed: %w", pm.LocalPort, err)
-		}
-		e.peers[pm.PeerID] = &peerState{
-			id:        pm.PeerID,
-			localPort: pm.LocalPort,
-			localConn: lconn,
-			mode:      "RELAY",
-		}
-		e.logf("[BRIDGE] peer=%s WG Endpoint=127.0.0.1:%d -> 127.0.0.1:%d", pm.PeerID, pm.LocalPort, cfg.WGListenPort)
-	}
+	e.bind = p2pbind.New(e.sendWGPacket)
 
 	globalEngine = e
 	go e.readExternalUDP()
-	for _, p := range e.peers {
-		go e.readLocalWG(p)
-	}
 	go e.stunLoop()
 	go e.punchLoop()
 	go e.relayLoop()
@@ -229,7 +215,59 @@ func Start(configJSON string, protector SocketProtector, sink LogSink) error {
 	return nil
 }
 
-// Stop shuts down the running engine and closes all sockets.
+// AttachTunFD binds the Android VpnService TUN file descriptor to wireguard-go.
+func AttachTunFD(fd int32) error {
+	globalMu.Lock()
+	e := globalEngine
+	globalMu.Unlock()
+	if e == nil {
+		return fmt.Errorf("engine is not running")
+	}
+
+	e.mu.Lock()
+	if e.wgDev != nil {
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	tunDev, _, err := tun.CreateUnmonitoredTUNFromFD(int(fd))
+	if err != nil {
+		return fmt.Errorf("CreateUnmonitoredTUNFromFD: %w", err)
+	}
+
+	logger := device.NewLogger(device.LogLevelError, "[WG] ")
+	wgDev := device.NewDevice(tunDev, e.bind, logger)
+
+	privHex, err := wgkey.Base64ToHex(e.keys.PrivateKeyBase64)
+	if err != nil {
+		wgDev.Close()
+		return err
+	}
+	if err := wgDev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\n", privHex)); err != nil {
+		wgDev.Close()
+		return fmt.Errorf("wg IpcSet private_key: %w", err)
+	}
+	if err := wgDev.Up(); err != nil {
+		wgDev.Close()
+		return fmt.Errorf("wg Up: %w", err)
+	}
+
+	e.mu.Lock()
+	e.tunDev = tunDev
+	e.wgDev = wgDev
+	cached := append([]proto.PeerInfo(nil), e.lastPeerList...)
+	vip := e.virtualIP
+	e.mu.Unlock()
+
+	e.logf("[WG] embedded WireGuard UP (vip=%s)", vip)
+	if len(cached) > 0 {
+		e.syncPeers(cached)
+	}
+	return nil
+}
+
+// Stop shuts down wireguard-go and all transport sockets.
 func Stop() {
 	globalMu.Lock()
 	defer globalMu.Unlock()
@@ -246,44 +284,14 @@ func IsRunning() bool {
 	return globalEngine != nil
 }
 
-// Status returns a concise JSON status summary for the Android UI.
-func Status() string {
-	globalMu.Lock()
-	e := globalEngine
-	globalMu.Unlock()
-	if e == nil {
-		return `{"running":false}`
-	}
-	e.mu.RLock()
-	ep := e.myEndpoint
-	sigOK := e.sigConn != nil
-	relOK := e.relayConn != nil
-	e.mu.RUnlock()
-
-	peerModes := make(map[string]string, len(e.peers))
-	for id, ps := range e.peers {
-		ps.mu.RLock()
-		peerModes[id] = ps.mode
-		ps.mu.RUnlock()
-	}
-	b, _ := json.Marshal(map[string]any{
-		"running":   true,
-		"endpoint":  ep,
-		"signal_ok": sigOK,
-		"relay_ok":  relOK,
-		"peers":     peerModes,
-	})
-	return string(b)
-}
-
 func (e *engine) stop() {
 	e.stopOnce.Do(func() {
 		close(e.stopCh)
-		_ = e.udpConn.Close()
-		for _, ps := range e.peers {
-			_ = ps.localConn.Close()
-		}
 		e.mu.Lock()
+		if e.wgDev != nil {
+			e.wgDev.Close()
+			e.wgDev = nil
+		}
 		if e.sigConn != nil {
 			_ = e.sigConn.Close()
 			e.sigConn = nil
@@ -293,7 +301,8 @@ func (e *engine) stop() {
 			e.relayConn = nil
 		}
 		e.mu.Unlock()
-		e.logf("[STOP] engine stopped")
+		_ = e.udpConn.Close()
+		e.logf("[STOP] VPN stopped")
 	})
 }
 
@@ -303,6 +312,76 @@ func (e *engine) isStopped() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (e *engine) sendWGPacket(peerID string, wgPayload []byte) error {
+	inner, err := proto.EncodeRelayFrame(e.cfg.NodeID, peerID, wgPayload)
+	if err != nil {
+		return err
+	}
+	obfsPkt, err := e.cipher.Seal(obfs.PacketWGData, inner)
+	if err != nil {
+		return err
+	}
+	e.mu.RLock()
+	ps := e.peers[peerID]
+	rc := e.relayConn
+	e.mu.RUnlock()
+	if ps != nil {
+		if directAddr := ps.getDirectAddr(); directAddr != nil {
+			if _, err := e.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
+				return nil
+			}
+		}
+	}
+	if rc == nil {
+		return fmt.Errorf("relay not connected")
+	}
+	frame, err := proto.EncodeRelayFrame(e.cfg.NodeID, peerID, obfsPkt)
+	if err != nil {
+		return err
+	}
+	return rc.WriteMessage(ws.OpBinary, frame)
+}
+
+func (e *engine) syncPeers(infos []proto.PeerInfo) {
+	e.mu.Lock()
+	e.lastPeerList = append([]proto.PeerInfo(nil), infos...)
+	wgDev := e.wgDev
+	var ipcBuf strings.Builder
+	for _, info := range infos {
+		if info.ID == "" || info.ID == e.cfg.NodeID {
+			continue
+		}
+		ps, ok := e.peers[info.ID]
+		if !ok {
+			ps = &peerState{id: info.ID, mode: "RELAY"}
+			e.peers[info.ID] = ps
+		}
+		ps.wgPubKey = info.WGPubKey
+		ps.virtualIP = info.VirtualIP
+		if info.Endpoint != "" {
+			if addr, err := net.ResolveUDPAddr("udp", info.Endpoint); err == nil {
+				ps.mu.Lock()
+				ps.remoteSTUN = addr
+				ps.mu.Unlock()
+			}
+		}
+		if info.WGPubKey != "" && info.VirtualIP != "" {
+			_ = e.bind.RegisterPeer(info.ID, info.VirtualIP)
+			if pubHex, err := wgkey.Base64ToHex(info.WGPubKey); err == nil {
+				fmt.Fprintf(&ipcBuf, "public_key=%s\nendpoint=%s:51820\nallowed_ip=%s/32\npersistent_keepalive_interval=25\n",
+					pubHex, info.VirtualIP, info.VirtualIP)
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	if wgDev != nil && ipcBuf.Len() > 0 {
+		if err := wgDev.IpcSet(ipcBuf.String()); err != nil {
+			e.logf("[WG] IpcSet peers error: %v", err)
+		}
 	}
 }
 
@@ -352,7 +431,10 @@ func (e *engine) readExternalUDP() {
 			if err != nil {
 				continue
 			}
-			if ps := e.peers[senderID]; ps != nil {
+			e.mu.RLock()
+			ps := e.peers[senderID]
+			e.mu.RUnlock()
+			if ps != nil {
 				ps.recordDirect(raddr, e.logf)
 				if pong, err := e.cipher.Seal(obfs.PacketPong, proto.EncodeProbe(e.probeSeq.Add(1), e.cfg.NodeID)); err == nil {
 					_, _ = e.udpConn.WriteToUDP(pong, raddr)
@@ -363,7 +445,10 @@ func (e *engine) readExternalUDP() {
 			if err != nil {
 				continue
 			}
-			if ps := e.peers[senderID]; ps != nil {
+			e.mu.RLock()
+			ps := e.peers[senderID]
+			e.mu.RUnlock()
+			if ps != nil {
 				ps.recordDirect(raddr, e.logf)
 			}
 		case obfs.PacketWGData:
@@ -371,9 +456,12 @@ func (e *engine) readExternalUDP() {
 			if err != nil {
 				continue
 			}
-			if ps := e.peers[srcID]; ps != nil {
+			e.mu.RLock()
+			ps := e.peers[srcID]
+			e.mu.RUnlock()
+			if ps != nil {
 				ps.recordDirect(raddr, e.logf)
-				_, _ = ps.localConn.WriteToUDP(wgPayload, e.wgLocalDst)
+				e.bind.Inject(srcID, wgPayload)
 			}
 		}
 	}
@@ -446,37 +534,6 @@ func (e *engine) stunLoop() {
 	}
 }
 
-func (e *engine) readLocalWG(ps *peerState) {
-	buf := make([]byte, 65535)
-	for {
-		n, _, err := ps.localConn.ReadFromUDP(buf)
-		if err != nil {
-			return
-		}
-		inner, err := proto.EncodeRelayFrame(e.cfg.NodeID, ps.id, buf[:n])
-		if err != nil {
-			continue
-		}
-		obfsPkt, err := e.cipher.Seal(obfs.PacketWGData, inner)
-		if err != nil {
-			continue
-		}
-		if directAddr := ps.getDirectAddr(); directAddr != nil {
-			if _, err := e.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
-				continue
-			}
-		}
-		e.mu.RLock()
-		rc := e.relayConn
-		e.mu.RUnlock()
-		if rc != nil {
-			if frame, err := proto.EncodeRelayFrame(e.cfg.NodeID, ps.id, obfsPkt); err == nil {
-				_ = rc.WriteMessage(ws.OpBinary, frame)
-			}
-		}
-	}
-}
-
 func (e *engine) sendPunchProbe(ps *peerState, addr *net.UDPAddr) {
 	if addr == nil {
 		return
@@ -494,7 +551,15 @@ func (e *engine) punchLoop() {
 		case <-e.stopCh:
 			return
 		case <-ticker.C:
+			e.mu.RLock()
+			snapshot := make([]*peerState, 0, len(e.peers))
 			for _, ps := range e.peers {
+				snapshot = append(snapshot, ps)
+			}
+			sig := e.sigConn
+			e.mu.RUnlock()
+
+			for _, ps := range snapshot {
 				ps.checkFallback(e.logf)
 				ps.mu.RLock()
 				remoteSTUN := ps.remoteSTUN
@@ -506,9 +571,6 @@ func (e *engine) punchLoop() {
 					continue
 				}
 				if remoteSTUN != nil {
-					e.mu.RLock()
-					sig := e.sigConn
-					e.mu.RUnlock()
 					if sig != nil {
 						_ = sig.WriteJSON(proto.SignalMessage{Type: proto.MsgPunch, TargetID: ps.id})
 					}
@@ -558,6 +620,7 @@ func (e *engine) signalLoop() {
 			NodeID:   e.cfg.NodeID,
 			Token:    e.cfg.Token,
 			Endpoint: ep,
+			WGPubKey: e.keys.PublicKeyBase64,
 		}); err != nil {
 			_ = conn.Close()
 			continue
@@ -598,18 +661,32 @@ func (e *engine) signalLoop() {
 				continue
 			}
 			switch msg.Type {
-			case proto.MsgPeers:
-				for _, info := range msg.Peers {
-					if ps := e.peers[info.ID]; ps != nil && info.Endpoint != "" {
-						if addr, err := net.ResolveUDPAddr("udp", info.Endpoint); err == nil {
-							ps.mu.Lock()
-							ps.remoteSTUN = addr
-							ps.mu.Unlock()
+			case proto.MsgError:
+				e.logf("[SIGNAL] server error: %s", msg.Error)
+			case proto.MsgWelcome:
+				if msg.VirtualIP != "" {
+					e.mu.Lock()
+					e.virtualIP = msg.VirtualIP
+					shouldNotify := !e.tunNotified
+					e.tunNotified = true
+					cb := e.tunCb
+					e.mu.Unlock()
+					e.logf("[IP] assigned virtual IP: %s (%s)", msg.VirtualIP, msg.Subnet)
+					if shouldNotify && cb != nil {
+						subnet := msg.Subnet
+						if subnet == "" {
+							subnet = "10.10.0.0/24"
 						}
+						cb.OnTunnelReady(msg.VirtualIP, subnet)
 					}
 				}
+			case proto.MsgPeers:
+				e.syncPeers(msg.Peers)
 			case proto.MsgPunch:
-				if ps := e.peers[msg.FromID]; ps != nil && msg.Endpoint != "" {
+				e.mu.RLock()
+				ps := e.peers[msg.FromID]
+				e.mu.RUnlock()
+				if ps != nil && msg.Endpoint != "" {
 					if addr, err := net.ResolveUDPAddr("udp", msg.Endpoint); err == nil {
 						ps.mu.Lock()
 						ps.remoteSTUN = addr
@@ -705,9 +782,7 @@ func (e *engine) relayLoop() {
 			if err != nil {
 				continue
 			}
-			if ps := e.peers[srcID]; ps != nil {
-				_, _ = ps.localConn.WriteToUDP(wgPayload, e.wgLocalDst)
-			}
+			e.bind.Inject(srcID, wgPayload)
 		}
 
 		close(done)
@@ -723,6 +798,3 @@ func (e *engine) relayLoop() {
 		}
 	}
 }
-
-// Keep syscall import referenced on non-Android platforms if needed.
-var _ = syscall.SOL_SOCKET
