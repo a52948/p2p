@@ -29,6 +29,7 @@ namespace P2PWGAgentGUI
         private TextBox txtPsk;
         private TextBox txtTunName;
         private CheckBox chkInsecure;
+        private CheckBox chkDebug;
         private Button btnToggle;
         private Button btnSave;
         private Button btnClearLog;
@@ -106,11 +107,25 @@ namespace P2PWGAgentGUI
 
             chkInsecure = new CheckBox
             {
-                Text = "跳过 TLS 证书校验（仅自签证书测试时勾选）",
+                Text = "跳过 TLS 证书校验",
                 Location = new Point(158, y),
-                Size = new Size(360, 24)
+                Size = new Size(165, 24)
+            };
+            chkDebug = new CheckBox
+            {
+                Text = "调试日志（显示握手详情）",
+                Location = new Point(328, y),
+                Size = new Size(200, 24)
+            };
+            chkDebug.CheckedChanged += (s, e) =>
+            {
+                if (IsAgentRunning())
+                {
+                    AppendLog("[GUI] 调试日志开关已更改，断开并重连 VPN 后生效。");
+                }
             };
             Controls.Add(chkInsecure);
+            Controls.Add(chkDebug);
             y += 32;
 
             btnToggle = new Button
@@ -378,7 +393,8 @@ namespace P2PWGAgentGUI
             sb.AppendLine("    \"stun.cloudflare.com:3478\",");
             sb.AppendLine("    \"stun.l.google.com:19302\"");
             sb.AppendLine("  ],");
-            sb.AppendLine("  \"insecure_skip_verify\": " + (chkInsecure.Checked ? "true" : "false"));
+            sb.AppendLine("  \"insecure_skip_verify\": " + (chkInsecure.Checked ? "true" : "false") + ",");
+            sb.AppendLine("  \"debug\": " + (chkDebug.Checked ? "true" : "false"));
             sb.AppendLine("}");
             File.WriteAllText(configPath, sb.ToString(), new UTF8Encoding(false));
         }
@@ -408,6 +424,7 @@ namespace P2PWGAgentGUI
                 txtPsk.Text = ExtractJsonString(json, "obfs_psk", "");
                 txtTunName.Text = ExtractJsonString(json, "tun_name", txtTunName.Text);
                 chkInsecure.Checked = Regex.IsMatch(json, "\"insecure_skip_verify\"\\s*:\\s*true");
+                chkDebug.Checked = Regex.IsMatch(json, "\"debug\"\\s*:\\s*true");
             }
             catch (Exception ex)
             {

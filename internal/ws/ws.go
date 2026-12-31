@@ -45,9 +45,10 @@ type Conn struct {
 	netConn net.Conn
 	br      *bufio.Reader
 	bw      *bufio.Writer
-	mu      sync.Mutex
-	closed  bool
-	isCli   bool
+	mu          sync.Mutex
+	closed      bool
+	isCli       bool
+	readTimeout time.Duration
 }
 
 // Upgrade upgrades an incoming HTTP request to a WebSocket connection.
@@ -254,9 +255,11 @@ func (c *Conn) ReadMessage() (opcode byte, data []byte, err error) {
 
 		switch op {
 		case OpPing:
+			c.refreshReadDeadline()
 			_ = c.WriteMessage(OpPong, payload)
 			continue
 		case OpPong:
+			c.refreshReadDeadline()
 			continue
 		case OpClose:
 			_ = c.Close()
@@ -354,7 +357,18 @@ func (c *Conn) WriteJSON(v any) error {
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		if d := time.Until(t); d > 0 {
+			c.readTimeout = d
+		}
+	}
 	return c.netConn.SetReadDeadline(t)
+}
+
+func (c *Conn) refreshReadDeadline() {
+	if c.readTimeout > 0 {
+		_ = c.netConn.SetReadDeadline(time.Now().Add(c.readTimeout))
+	}
 }
 
 func (c *Conn) Close() error {

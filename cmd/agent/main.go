@@ -42,6 +42,7 @@ type AgentConfig struct {
 	UDPBindAddr        string   `json:"udp_bind_addr,omitempty"`
 	STUNServers        []string `json:"stun_servers,omitempty"`
 	InsecureSkipVerify bool     `json:"insecure_skip_verify,omitempty"`
+	Debug              bool     `json:"debug,omitempty"`
 }
 
 type peerState struct {
@@ -174,10 +175,18 @@ func (a *Agent) sendWGPacket(peerID string, wgPayload []byte) error {
 	rc := a.relayConn
 	a.mu.RUnlock()
 
+	if peerID == "" {
+		if a.cfg.Debug {
+			log.Printf("[P2P-DBG] sendWGPacket dropped: empty peerID (len=%d)", len(wgPayload))
+		}
+		return fmt.Errorf("empty peerID")
+	}
 	if ps != nil {
 		if directAddr := ps.getDirectAddr(); directAddr != nil {
 			if _, err := a.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
 				return nil
+			} else if a.cfg.Debug {
+				log.Printf("[P2P-DBG] UDP send to %s (%s) failed: %v (fallback relay)", peerID, directAddr, err)
 			}
 		}
 	}
@@ -221,7 +230,11 @@ func (a *Agent) ensureWireGuardUp(virtualIP, subnet string) error {
 		return err
 	}
 
-	logger := device.NewLogger(device.LogLevelError, "[WG] ")
+	logLevel := device.LogLevelError
+	if a.cfg.Debug {
+		logLevel = device.LogLevelVerbose
+	}
+	logger := device.NewLogger(logLevel, "[WG] ")
 	wgDev := device.NewDevice(tunDev, a.bind, logger)
 
 	privHex, err := wgkey.Base64ToHex(a.keys.PrivateKeyBase64)
@@ -298,9 +311,15 @@ func (a *Agent) syncPeers(infos []proto.PeerInfo) {
 	}
 	a.mu.Unlock()
 
-	if wgDev != nil && ipcBuf.Len() > 0 {
+	if wgDev == nil && ipcBuf.Len() > 0 {
+		if a.cfg.Debug {
+			log.Printf("[WG] warning: wgDev not initialized yet, skipping peer sync")
+		}
+	} else if wgDev != nil && ipcBuf.Len() > 0 {
 		if err := wgDev.IpcSet(ipcBuf.String()); err != nil {
 			log.Printf("[WG] IpcSet peers error: %v", err)
+		} else if a.cfg.Debug {
+			log.Printf("[WG] synced %d peer(s) to embedded WireGuard", len(infos)-1)
 		}
 	}
 }
@@ -352,6 +371,9 @@ func (a *Agent) readExternalUDP() {
 		}
 		pktType, payload, err := a.cipher.Open(pkt)
 		if err != nil {
+			if a.cfg.Debug {
+				log.Printf("[OBFS] UDP decrypt failed from %s (len=%d): %v", raddr, len(pkt), err)
+			}
 			continue
 		}
 		switch pktType {
@@ -391,6 +413,8 @@ func (a *Agent) readExternalUDP() {
 			if ps != nil {
 				ps.recordDirect(raddr)
 				a.bind.Inject(srcID, wgPayload)
+			} else if a.cfg.Debug {
+				log.Printf("[P2P-DBG] RX WG packet from unknown peer %q", srcID)
 			}
 		}
 	}
@@ -782,6 +806,7 @@ func (a *Agent) relayLoop() {
 
 func main() {
 	cfgPath := flag.String("config", "agent.json", "path to agent JSON config file")
+	debugFlag := flag.Bool("debug", false, "enable verbose WireGuard handshake and P2P debug logs")
 	flag.Parse()
 
 	b, err := os.ReadFile(*cfgPath)
@@ -791,6 +816,9 @@ func main() {
 	var cfg AgentConfig
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		log.Fatalf("parse config: %v", err)
+	}
+	if *debugFlag {
+		cfg.Debug = true
 	}
 
 	agent, err := NewAgent(cfg)
