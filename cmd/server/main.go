@@ -41,6 +41,7 @@ type signalClient struct {
 	network     string
 	nodeID      string
 	endpoint    string
+	lanAddrs    []string
 	wgPubKey    string
 	virtualIP   string
 	connectedAt time.Time
@@ -526,6 +527,7 @@ func (h *Hub) snapshotPeers(network string) []proto.PeerInfo {
 		out = append(out, proto.PeerInfo{
 			ID:        c.nodeID,
 			Endpoint:  c.endpoint,
+			LANAddrs:  c.lanAddrs,
 			WGPubKey:  c.wgPubKey,
 			VirtualIP: c.virtualIP,
 			Online:    true,
@@ -545,6 +547,7 @@ func (h *Hub) broadcastPeers(network string) {
 		peers = append(peers, proto.PeerInfo{
 			ID:        c.nodeID,
 			Endpoint:  c.endpoint,
+			LANAddrs:  c.lanAddrs,
 			WGPubKey:  c.wgPubKey,
 			VirtualIP: c.virtualIP,
 			Online:    true,
@@ -601,6 +604,7 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		network:     network,
 		nodeID:      reg.NodeID,
 		endpoint:    reg.Endpoint,
+		lanAddrs:    reg.LANAddrs,
 		wgPubKey:    reg.WGPubKey,
 		virtualIP:   vip,
 		connectedAt: time.Now(),
@@ -657,9 +661,14 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 			_ = conn.WriteJSON(proto.SignalMessage{Type: proto.MsgPong})
 
 		case proto.MsgSTUNUpdate:
-			if msg.Endpoint != "" && msg.Endpoint != sc.endpoint {
+			if (msg.Endpoint != "" && msg.Endpoint != sc.endpoint) || len(msg.LANAddrs) > 0 {
 				h.mu.Lock()
-				sc.endpoint = msg.Endpoint
+				if msg.Endpoint != "" {
+					sc.endpoint = msg.Endpoint
+				}
+				if len(msg.LANAddrs) > 0 {
+					sc.lanAddrs = msg.LANAddrs
+				}
 				h.mu.Unlock()
 				log.Printf("[STUN] %s/%s -> %s", network, sc.nodeID, msg.Endpoint)
 				h.broadcastPeers(network)
@@ -674,11 +683,15 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 			srcEndpoint := sc.endpoint
 			h.mu.RUnlock()
 			if target != nil {
+				h.mu.RLock()
+				srcLAN := sc.lanAddrs
+				h.mu.RUnlock()
 				_ = target.conn.WriteJSON(proto.SignalMessage{
 					Type:     proto.MsgPunch,
 					Network:  network,
 					FromID:   sc.nodeID,
 					Endpoint: srcEndpoint,
+					LANAddrs: srcLAN,
 				})
 			}
 		}

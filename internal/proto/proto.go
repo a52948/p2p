@@ -21,6 +21,7 @@ const (
 type PeerInfo struct {
 	ID        string `json:"id"`
 	Endpoint  string `json:"endpoint,omitempty"`   // Public IP:Port discovered via public STUN
+	LANAddrs  []string `json:"lan_addrs,omitempty"` // Local LAN IP:Port candidates
 	WGPubKey  string `json:"wg_pubkey,omitempty"`  // Base64 WireGuard public key
 	VirtualIP string `json:"virtual_ip,omitempty"` // Assigned VPN IP (e.g. 10.10.0.2)
 	Online    bool   `json:"online"`
@@ -35,6 +36,7 @@ type SignalMessage struct {
 	TargetID  string     `json:"target_id,omitempty"`
 	FromID    string     `json:"from_id,omitempty"`
 	Endpoint  string     `json:"endpoint,omitempty"`
+	LANAddrs  []string   `json:"lan_addrs,omitempty"`
 	WGPubKey  string     `json:"wg_pubkey,omitempty"`
 	VirtualIP string     `json:"virtual_ip,omitempty"`
 	Subnet    string     `json:"subnet,omitempty"` // e.g. 10.10.0.0/24

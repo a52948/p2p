@@ -57,6 +57,7 @@ type peerState struct {
 
 	mu             sync.RWMutex
 	remoteSTUN     *net.UDPAddr
+	lanAddrs       []*net.UDPAddr
 	directAddr     *net.UDPAddr
 	lastDirectSeen time.Time
 	mode           string
@@ -170,9 +171,10 @@ func Start(configJSON string, protector SocketProtector, sink LogSink, tunCb Tun
 	}
 	if len(cfg.STUNServers) == 0 {
 		cfg.STUNServers = []string{
+			"stun.miwifi.com:3478",
+			"stun.chat.bilibili.com:3478",
 			"stun.cloudflare.com:3478",
 			"stun.l.google.com:19302",
-			"stun.miwifi.com:3478",
 		}
 	}
 
@@ -361,12 +363,31 @@ func (e *engine) syncPeers(infos []proto.PeerInfo) {
 		}
 		ps.wgPubKey = info.WGPubKey
 		ps.virtualIP = info.VirtualIP
+		punchNow := false
 		if info.Endpoint != "" {
 			if addr, err := net.ResolveUDPAddr("udp", info.Endpoint); err == nil {
 				ps.mu.Lock()
+				if ps.remoteSTUN == nil || ps.remoteSTUN.String() != addr.String() {
+					punchNow = true
+				}
 				ps.remoteSTUN = addr
 				ps.mu.Unlock()
 			}
+		}
+		if len(info.LANAddrs) > 0 {
+			var lAddrs []*net.UDPAddr
+			for _, ls := range info.LANAddrs {
+				if la, err := net.ResolveUDPAddr("udp", ls); err == nil {
+					lAddrs = append(lAddrs, la)
+				}
+			}
+			ps.mu.Lock()
+			ps.lanAddrs = lAddrs
+			ps.mu.Unlock()
+			punchNow = true
+		}
+		if punchNow && ps.getDirectAddr() == nil {
+			go e.burstPunch(ps)
 		}
 		if info.WGPubKey != "" && info.VirtualIP != "" {
 			_ = e.bind.RegisterPeer(info.ID, info.VirtualIP)
@@ -482,8 +503,51 @@ func (e *engine) handleSTUNResponse(pkt []byte) {
 	}
 }
 
+func collectLANAddrs(udpConn *net.UDPConn) []string {
+	laddr, ok := udpConn.LocalAddr().(*net.UDPAddr)
+	if !ok || laddr.Port == 0 {
+		return nil
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			out = append(out, net.JoinHostPort(ip4.String(), fmt.Sprintf("%d", laddr.Port)))
+		}
+	}
+	return out
+}
+
 func (e *engine) discoverPublicAddr() string {
-	for _, srv := range e.cfg.STUNServers {
+	servers := e.cfg.STUNServers
+	if len(servers) == 0 {
+		return ""
+	}
+	winner := make(chan *net.UDPAddr, len(servers))
+	txIDs := make([][12]byte, 0, len(servers))
+
+	for _, srv := range servers {
 		ch := make(chan *net.UDPAddr, 1)
 		txID, err := stun.SendRequest(e.udpConn, srv)
 		if err != nil {
@@ -492,19 +556,60 @@ func (e *engine) discoverPublicAddr() string {
 		e.stunMu.Lock()
 		e.stunWait[txID] = ch
 		e.stunMu.Unlock()
+		txIDs = append(txIDs, txID)
 
-		select {
-		case addr := <-ch:
-			return addr.String()
-		case <-e.stopCh:
-			return ""
-		case <-time.After(2 * time.Second):
-			e.stunMu.Lock()
-			delete(e.stunWait, txID)
-			e.stunMu.Unlock()
+		go func(c chan *net.UDPAddr) {
+			select {
+			case addr := <-c:
+				select {
+				case winner <- addr:
+				default:
+				}
+			case <-time.After(2 * time.Second):
+			}
+		}(ch)
+	}
+
+	if len(txIDs) == 0 {
+		return ""
+	}
+
+	var res string
+	select {
+	case addr := <-winner:
+		res = addr.String()
+	case <-time.After(2 * time.Second):
+	}
+
+	e.stunMu.Lock()
+	for _, id := range txIDs {
+		delete(e.stunWait, id)
+	}
+	e.stunMu.Unlock()
+	return res
+}
+
+func (e *engine) burstPunch(ps *peerState) {
+	ps.mu.RLock()
+	var targets []*net.UDPAddr
+	for _, la := range ps.lanAddrs {
+		if la != nil {
+			targets = append(targets, la)
 		}
 	}
-	return ""
+	if ps.remoteSTUN != nil {
+		targets = append(targets, ps.remoteSTUN)
+	}
+	ps.mu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	for i := 0; i < 6; i++ {
+		for _, t := range targets {
+			e.sendPunchProbe(ps, t)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func (e *engine) stunLoop() {
@@ -522,6 +627,7 @@ func (e *engine) stunLoop() {
 					_ = sig.WriteJSON(proto.SignalMessage{
 						Type:     proto.MsgSTUNUpdate,
 						Endpoint: ep,
+						LANAddrs: collectLANAddrs(e.udpConn),
 					})
 				}
 			}
@@ -620,6 +726,7 @@ func (e *engine) signalLoop() {
 			NodeID:   e.cfg.NodeID,
 			Token:    e.cfg.Token,
 			Endpoint: ep,
+			LANAddrs: collectLANAddrs(e.udpConn),
 			WGPubKey: e.keys.PublicKeyBase64,
 		}); err != nil {
 			_ = conn.Close()

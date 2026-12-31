@@ -373,9 +373,10 @@ namespace P2PWGAgentGUI
             sb.AppendLine("  \"tun_name\": \"" + EscJson(tunName) + "\",");
             sb.AppendLine("  \"udp_bind_addr\": \"0.0.0.0:0\",");
             sb.AppendLine("  \"stun_servers\": [");
+            sb.AppendLine("    \"stun.miwifi.com:3478\",");
+            sb.AppendLine("    \"stun.chat.bilibili.com:3478\",");
             sb.AppendLine("    \"stun.cloudflare.com:3478\",");
-            sb.AppendLine("    \"stun.l.google.com:19302\",");
-            sb.AppendLine("    \"stun.miwifi.com:3478\"");
+            sb.AppendLine("    \"stun.l.google.com:19302\"");
             sb.AppendLine("  ],");
             sb.AppendLine("  \"insecure_skip_verify\": " + (chkInsecure.Checked ? "true" : "false"));
             sb.AppendLine("}");

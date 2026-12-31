@@ -119,9 +119,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildConfigJson(): String {
         val stunServers = JSONArray().apply {
+            put("stun.miwifi.com:3478")
+            put("stun.chat.bilibili.com:3478")
             put("stun.cloudflare.com:3478")
             put("stun.l.google.com:19302")
-            put("stun.miwifi.com:3478")
         }
         return JSONObject().apply {
             put("server_url", etServerUrl.text.toString().trim())
