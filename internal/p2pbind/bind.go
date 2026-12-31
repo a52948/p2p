@@ -25,22 +25,35 @@ type Endpoint struct {
 
 func (e *Endpoint) ClearSrc()           {}
 func (e *Endpoint) SrcToString() string { return "" }
-func (e *Endpoint) DstToString() string { return net.JoinHostPort(e.vip.String(), "51820") }
-func (e *Endpoint) DstToBytes() []byte  { return e.vip.AsSlice() }
-func (e *Endpoint) DstIP() netip.Addr   { return e.vip }
-func (e *Endpoint) SrcIP() netip.Addr   { return netip.Addr{} }
+func (e *Endpoint) DstToString() string {
+	if !e.vip.IsValid() {
+		return "unknown:51820"
+	}
+	return net.JoinHostPort(e.vip.String(), "51820")
+}
+func (e *Endpoint) DstToBytes() []byte {
+	if !e.vip.IsValid() {
+		return []byte(e.peerID)
+	}
+	return e.vip.AsSlice()
+}
+func (e *Endpoint) DstIP() netip.Addr { return e.vip }
+func (e *Endpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 // Bind implements conn.Bind for embedded wireguard-go, routing all WireGuard traffic
 // through our AES-256-GCM obfuscated P2P UDP / WSS Relay transport instead of raw UDP.
+//
+// Important: wireguard-go calls Close() followed by Open() during BindUpdate() /
+// `listen_port=0` UAPI updates. Therefore Close() must NOT permanently close recvCh;
+// it only closes the current generation's done channel so Open() can cleanly resume.
 type Bind struct {
 	sender SenderFn
 
-	mu        sync.RWMutex
-	ipToPeer  map[netip.Addr]string
-	peerToEP  map[string]*Endpoint
-	recvCh    chan incomingPacket
-	closeOnce sync.Once
-	closed    bool
+	mu       sync.RWMutex
+	ipToPeer map[netip.Addr]string
+	peerToEP map[string]*Endpoint
+	recvCh   chan incomingPacket
+	done     chan struct{}
 }
 
 func New(sender SenderFn) *Bind {
@@ -69,12 +82,6 @@ func (b *Bind) RegisterPeer(peerID string, virtualIP string) error {
 func (b *Bind) Inject(peerID string, data []byte) {
 	cp := make([]byte, len(data))
 	copy(cp, data)
-	b.mu.RLock()
-	closed := b.closed
-	b.mu.RUnlock()
-	if closed {
-		return
-	}
 	select {
 	case b.recvCh <- incomingPacket{peerID: peerID, data: cp}:
 	default:
@@ -83,36 +90,45 @@ func (b *Bind) Inject(peerID string, data []byte) {
 }
 
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	fn := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		pkt, ok := <-b.recvCh
-		if !ok {
-			return 0, net.ErrClosed
-		}
-		if len(packets) == 0 || len(pkt.data) > len(packets[0]) {
-			return 0, errors.New("p2pbind: receive buffer too small")
-		}
-		n := copy(packets[0], pkt.data)
-		sizes[0] = n
+	b.mu.Lock()
+	if b.done != nil {
+		close(b.done)
+	}
+	done := make(chan struct{})
+	b.done = done
+	b.mu.Unlock()
 
-		b.mu.RLock()
-		ep := b.peerToEP[pkt.peerID]
-		b.mu.RUnlock()
-		if ep == nil {
-			ep = &Endpoint{peerID: pkt.peerID}
+	fn := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		select {
+		case <-done:
+			return 0, net.ErrClosed
+		case pkt := <-b.recvCh:
+			if len(packets) == 0 || len(pkt.data) > len(packets[0]) {
+				return 0, errors.New("p2pbind: receive buffer too small")
+			}
+			n := copy(packets[0], pkt.data)
+			sizes[0] = n
+
+			b.mu.RLock()
+			ep := b.peerToEP[pkt.peerID]
+			b.mu.RUnlock()
+			if ep == nil {
+				ep = &Endpoint{peerID: pkt.peerID}
+			}
+			eps[0] = ep
+			return 1, nil
 		}
-		eps[0] = ep
-		return 1, nil
 	}
 	return []conn.ReceiveFunc{fn}, 0, nil
 }
 
 func (b *Bind) Close() error {
-	b.closeOnce.Do(func() {
-		b.mu.Lock()
-		b.closed = true
-		close(b.recvCh)
-		b.mu.Unlock()
-	})
+	b.mu.Lock()
+	if b.done != nil {
+		close(b.done)
+		b.done = nil
+	}
+	b.mu.Unlock()
 	return nil
 }
 
