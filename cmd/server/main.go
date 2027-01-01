@@ -674,6 +674,23 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 				h.broadcastPeers(network)
 			}
 
+		case proto.MsgPeerMode:
+			if msg.TargetID == "" || (msg.Mode != "p2p" && msg.Mode != "relay") {
+				continue
+			}
+			h.mu.RLock()
+			target := h.signals[network][msg.TargetID]
+			h.mu.RUnlock()
+			if target != nil {
+				_ = target.conn.WriteJSON(proto.SignalMessage{
+					Type:    proto.MsgPeerMode,
+					Network: network,
+					FromID:  sc.nodeID,
+					Mode:    msg.Mode,
+				})
+				log.Printf("[MODE] %s/%s -> %s mode=%s", network, sc.nodeID, msg.TargetID, msg.Mode)
+			}
+
 		case proto.MsgPunch:
 			if msg.TargetID == "" {
 				continue

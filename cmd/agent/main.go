@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -42,6 +43,7 @@ type AgentConfig struct {
 	UDPBindAddr        string   `json:"udp_bind_addr,omitempty"`
 	STUNServers        []string `json:"stun_servers,omitempty"`
 	InsecureSkipVerify bool     `json:"insecure_skip_verify,omitempty"`
+	Mode               string   `json:"mode,omitempty"` // "p2p" (default) or "relay"
 	Debug              bool     `json:"debug,omitempty"`
 }
 
@@ -54,13 +56,24 @@ type peerState struct {
 	remoteSTUN     *net.UDPAddr
 	lanAddrs       []*net.UDPAddr
 	directAddr     *net.UDPAddr
-	lastDirectSeen time.Time
-	mode           string // "DIRECT" or "RELAY"
+	lastDirectSeen   time.Time
+	mode             string // "DIRECT" or "RELAY"
+	localForceRelay  bool
+	remoteForceRelay bool
+}
+
+func (p *peerState) isRelayForced() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.localForceRelay || p.remoteForceRelay
 }
 
 func (p *peerState) recordDirect(addr *net.UDPAddr) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.localForceRelay || p.remoteForceRelay {
+		return
+	}
 	p.directAddr = addr
 	p.lastDirectSeen = time.Now()
 	if p.mode != "DIRECT" {
@@ -72,7 +85,7 @@ func (p *peerState) recordDirect(addr *net.UDPAddr) {
 func (p *peerState) getDirectAddr() *net.UDPAddr {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.directAddr != nil && time.Since(p.lastDirectSeen) < 25*time.Second {
+	if !p.localForceRelay && !p.remoteForceRelay && p.directAddr != nil && time.Since(p.lastDirectSeen) < 25*time.Second {
 		return p.directAddr
 	}
 	return nil
@@ -118,6 +131,10 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	if cfg.TUNName == "" {
 		cfg.TUNName = defaultTUNName
+	}
+	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if cfg.Mode != "relay" {
+		cfg.Mode = "p2p"
 	}
 	if cfg.UDPBindAddr == "" {
 		cfg.UDPBindAddr = "0.0.0.0:0"
@@ -181,7 +198,7 @@ func (a *Agent) sendWGPacket(peerID string, wgPayload []byte) error {
 		}
 		return fmt.Errorf("empty peerID")
 	}
-	if ps != nil {
+	if a.cfg.Mode != "relay" && ps != nil {
 		if directAddr := ps.getDirectAddr(); directAddr != nil {
 			if _, err := a.udpConn.WriteToUDP(obfsPkt, directAddr); err == nil {
 				if a.cfg.Debug && (len(wgPayload) == 148 || len(wgPayload) == 92 || len(wgPayload) == 64 || len(wgPayload) == 32) {
@@ -304,7 +321,7 @@ func (a *Agent) syncPeers(infos []proto.PeerInfo) {
 			ps.mu.Unlock()
 			punchNow = true
 		}
-		if punchNow && ps.getDirectAddr() == nil {
+		if a.cfg.Mode != "relay" && !ps.isRelayForced() && punchNow && ps.getDirectAddr() == nil {
 			go a.burstPunch(ps)
 		}
 		if info.WGPubKey != "" && info.VirtualIP != "" {
@@ -355,11 +372,70 @@ func (a *Agent) tlsConfig() *tls.Config {
 }
 
 func (a *Agent) Run() {
-	go a.readExternalUDP()
-	go a.stunLoop()
-	go a.punchLoop()
+	if a.cfg.Mode != "relay" {
+		go a.readExternalUDP()
+		go a.stunLoop()
+		go a.punchLoop()
+	} else {
+		log.Printf("[MODE] relay-only mode enabled (STUN and UDP punching disabled)")
+	}
+	go a.peerStatusLoop()
+	go a.commandLoop()
 	go a.relayLoop()
 	a.signalLoop()
+}
+
+type peerStatusItem struct {
+	ID         string   `json:"id"`
+	VIP        string   `json:"vip"`
+	Mode       string   `json:"mode"`
+	DirectAddr string   `json:"direct_addr,omitempty"`
+	STUNAddr   string   `json:"stun_addr,omitempty"`
+	LANAddrs   []string `json:"lan_addrs,omitempty"`
+}
+
+func (a *Agent) peerStatusLoop() {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		a.mu.RLock()
+		items := make([]peerStatusItem, 0, len(a.peers))
+		for _, ps := range a.peers {
+			ps.mu.RLock()
+			mode := ps.mode
+			if mode == "" {
+				mode = "RELAY"
+			}
+			if ps.localForceRelay || ps.remoteForceRelay {
+				mode = "RELAY*"
+			}
+			item := peerStatusItem{
+				ID:   ps.id,
+				VIP:  ps.virtualIP,
+				Mode: mode,
+			}
+			if ps.directAddr != nil && time.Since(ps.lastDirectSeen) < 25*time.Second {
+				item.DirectAddr = ps.directAddr.String()
+			}
+			if ps.remoteSTUN != nil {
+				item.STUNAddr = ps.remoteSTUN.String()
+			}
+			for _, la := range ps.lanAddrs {
+				if la != nil {
+					item.LANAddrs = append(item.LANAddrs, la.String())
+				}
+			}
+			ps.mu.RUnlock()
+			items = append(items, item)
+		}
+		a.mu.RUnlock()
+
+		b, err := json.Marshal(items)
+		if err != nil {
+			continue
+		}
+		log.Printf("[PEERLIST] %s", string(b))
+	}
 }
 
 func (a *Agent) readExternalUDP() {
@@ -607,6 +683,9 @@ func (a *Agent) punchLoop() {
 			isDirect := ps.directAddr != nil && time.Since(ps.lastDirectSeen) < 25*time.Second
 			ps.mu.RUnlock()
 
+			if ps.isRelayForced() {
+				continue
+			}
 			if isDirect && directAddr != nil {
 				a.sendPunchProbe(ps, directAddr)
 				continue
@@ -622,6 +701,66 @@ func (a *Agent) punchLoop() {
 					}
 				}(ps, remoteSTUN)
 			}
+		}
+	}
+}
+
+func (a *Agent) setPeerMode(peerID, mode string, notify bool) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "p2p" && mode != "relay" {
+		return
+	}
+	a.mu.RLock()
+	ps := a.peers[peerID]
+	sig := a.sigConn
+	a.mu.RUnlock()
+	if ps == nil {
+		log.Printf("[MODE] peer=%s not found", peerID)
+		return
+	}
+
+	ps.mu.Lock()
+	if notify {
+		ps.localForceRelay = (mode == "relay")
+	} else {
+		ps.remoteForceRelay = (mode == "relay")
+	}
+	forced := ps.localForceRelay || ps.remoteForceRelay
+	if forced {
+		ps.directAddr = nil
+		ps.lastDirectSeen = time.Time{}
+		ps.mode = "RELAY"
+	}
+	ps.mu.Unlock()
+
+	if notify && sig != nil {
+		_ = sig.WriteJSON(proto.SignalMessage{
+			Type:     proto.MsgPeerMode,
+			TargetID: peerID,
+			Mode:     mode,
+		})
+	}
+
+	if forced {
+		src := "remote"
+		if notify {
+			src = "local"
+		}
+		log.Printf("[MODE] peer=%s -> RELAY (instant switch, by=%s)", peerID, src)
+	} else {
+		log.Printf("[MODE] peer=%s -> P2P (resuming direct punch)", peerID)
+		if a.cfg.Mode != "relay" {
+			go a.burstPunch(ps)
+		}
+	}
+}
+
+func (a *Agent) commandLoop() {
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 3 && strings.EqualFold(fields[0], "MODE") {
+			a.setPeerMode(fields[1], fields[2], true)
 		}
 	}
 }
@@ -642,11 +781,15 @@ func (a *Agent) signalLoop() {
 		a.mu.RLock()
 		ep := a.myEndpoint
 		a.mu.RUnlock()
-		if ep == "" {
-			ep = a.discoverPublicAddr()
-			a.mu.Lock()
-			a.myEndpoint = ep
-			a.mu.Unlock()
+		var lanAddrs []string
+		if a.cfg.Mode != "relay" {
+			if ep == "" {
+				ep = a.discoverPublicAddr()
+				a.mu.Lock()
+				a.myEndpoint = ep
+				a.mu.Unlock()
+			}
+			lanAddrs = collectLANAddrs(a.udpConn)
 		}
 
 		if err := conn.WriteJSON(proto.SignalMessage{
@@ -655,7 +798,7 @@ func (a *Agent) signalLoop() {
 			NodeID:   a.cfg.NodeID,
 			Token:    a.cfg.Token,
 			Endpoint: ep,
-			LANAddrs: collectLANAddrs(a.udpConn),
+			LANAddrs: lanAddrs,
 			WGPubKey: a.keys.PublicKeyBase64,
 		}); err != nil {
 			_ = conn.Close()
@@ -707,7 +850,14 @@ func (a *Agent) signalLoop() {
 				}
 			case proto.MsgPeers:
 				a.syncPeers(msg.Peers)
+			case proto.MsgPeerMode:
+				if msg.FromID != "" && (msg.Mode == "p2p" || msg.Mode == "relay") {
+					a.setPeerMode(msg.FromID, msg.Mode, false)
+				}
 			case proto.MsgPunch:
+				if a.cfg.Mode == "relay" {
+					continue
+				}
 				a.mu.RLock()
 				ps := a.peers[msg.FromID]
 				a.mu.RUnlock()
@@ -818,6 +968,7 @@ func (a *Agent) relayLoop() {
 
 func main() {
 	cfgPath := flag.String("config", "agent.json", "path to agent JSON config file")
+	modeFlag := flag.String("mode", "", "connection mode: p2p (default) or relay")
 	debugFlag := flag.Bool("debug", false, "enable verbose WireGuard handshake and P2P debug logs")
 	flag.Parse()
 
@@ -828,6 +979,9 @@ func main() {
 	var cfg AgentConfig
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		log.Fatalf("parse config: %v", err)
+	}
+	if *modeFlag != "" {
+		cfg.Mode = *modeFlag
 	}
 	if *debugFlag {
 		cfg.Debug = true

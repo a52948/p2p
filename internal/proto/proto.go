@@ -12,6 +12,7 @@ const (
 	MsgPeers      = "peers"
 	MsgSTUNUpdate = "stun_update"
 	MsgPunch      = "punch"
+	MsgPeerMode   = "peer_mode"
 	MsgPing       = "ping"
 	MsgPong       = "pong"
 	MsgError      = "error"
@@ -40,6 +41,7 @@ type SignalMessage struct {
 	WGPubKey  string     `json:"wg_pubkey,omitempty"`
 	VirtualIP string     `json:"virtual_ip,omitempty"`
 	Subnet    string     `json:"subnet,omitempty"` // e.g. 10.10.0.0/24
+	Mode      string     `json:"mode,omitempty"`   // "p2p" or "relay"
 	Peers     []PeerInfo `json:"peers,omitempty"`
 	Error     string     `json:"error,omitempty"`
 }
