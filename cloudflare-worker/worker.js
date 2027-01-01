@@ -17,8 +17,8 @@ const ADMIN_HTML = "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta char
 
 export default {
   async fetch(request, env) {
-    const id = env.HUB.idFromName("global");
-    const stub = env.HUB.get(id);
+    const id = env.HUB.idFromName("global-apac");
+    const stub = env.HUB.get(id, { locationHint: "apac" });
     return stub.fetch(request);
   },
 };
