@@ -17,8 +17,8 @@ const ADMIN_HTML = "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta char
 
 export default {
   async fetch(request, env) {
-    const id = env.HUB.idFromName("global");
-    const stub = env.HUB.get(id);
+    const id = env.HUB.idFromName("global-apac");
+    const stub = env.HUB.get(id, { locationHint: "apac" });
     return stub.fetch(request);
   },
 };
@@ -162,19 +162,21 @@ export class HubDO {
   }
 
   getNodeToken() {
-    return typeof this.env.NODE_TOKEN === "string" ? this.env.NODE_TOKEN : "";
+    return typeof this.env.NODE_TOKEN === "string" ? this.env.NODE_TOKEN.trim() : "";
   }
 
   getAdminUser() {
-    return typeof this.env.ADMIN_USER === "string" && this.env.ADMIN_USER !== ""
-      ? this.env.ADMIN_USER
-      : DEFAULT_ADMIN_USER;
+    if (typeof this.env.ADMIN_USER === "string" && this.env.ADMIN_USER.trim() !== "") {
+      return this.env.ADMIN_USER.trim();
+    }
+    return DEFAULT_ADMIN_USER;
   }
 
   getAdminPass() {
-    return typeof this.env.ADMIN_PASS === "string" && this.env.ADMIN_PASS !== ""
-      ? this.env.ADMIN_PASS
-      : DEFAULT_ADMIN_PASS;
+    if (typeof this.env.ADMIN_PASS === "string" && this.env.ADMIN_PASS.trim() !== "") {
+      return this.env.ADMIN_PASS.trim();
+    }
+    return DEFAULT_ADMIN_PASS;
   }
 
   nodeAuthOK(provided) {
@@ -310,7 +312,18 @@ export class HubDO {
       });
     }
     if (path === "/healthz") {
-      return jsonResp({ status: "ok", time: new Date().toISOString() });
+      const hasU = typeof this.env.ADMIN_USER === "string" && this.env.ADMIN_USER.trim() !== "";
+      const hasP = typeof this.env.ADMIN_PASS === "string" && this.env.ADMIN_PASS.trim() !== "";
+      const hasT = typeof this.env.NODE_TOKEN === "string" && this.env.NODE_TOKEN.trim() !== "";
+      return jsonResp({
+        status: "ok",
+        time: new Date().toISOString(),
+        has_admin_user: hasU,
+        has_admin_pass: hasP,
+        has_node_token: hasT,
+        admin_user_len: this.getAdminUser().length,
+        admin_pass_len: this.getAdminPass().length,
+      });
     }
     if (path === "/api/v1/login") return this.handleLogin(request);
     if (path === "/api/v1/logout") return this.handleLogout(request, url);
@@ -350,8 +363,8 @@ export class HubDO {
       return jsonResp({ error: "请求格式错误" }, 400);
     }
 
-    const userOK = timingSafeEqualStr(body.username, this.getAdminUser());
-    const passOK = timingSafeEqualStr(body.password, this.getAdminPass());
+    const userOK = timingSafeEqualStr(String(body.username || "").trim(), this.getAdminUser());
+    const passOK = timingSafeEqualStr(String(body.password || "").trim(), this.getAdminPass());
 
     if (!userOK || !passOK) {
       const cur = this.loginAttempts[clientIP] || { failures: 0, lockedUntil: 0 };
