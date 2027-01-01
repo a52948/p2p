@@ -86,7 +86,7 @@ namespace P2PWGAgentGUI
 
         private void InitUI()
         {
-            Text = "P2P WG VPN (内嵌 WireGuard)";
+            Text = "DF-5C P2P";
             Size = new Size(680, 714);
             MinimumSize = new Size(620, 580);
             StartPosition = FormStartPosition.CenterScreen;
@@ -95,7 +95,7 @@ namespace P2PWGAgentGUI
 
             var lblHint = new Label
             {
-                Text = "已内嵌 WireGuard，无需另装官方客户端。请确保同目录有 p2p-agent-windows-amd64.exe 和 wintun.dll，并以管理员身份运行。关闭窗口会自动缩小到右下角托盘。",
+                Text = "请确保同目录有 p2p-agent-windows-amd64.exe 和 wintun.dll，并以管理员身份运行。关闭窗口会自动缩小到右下角托盘。",
                 Location = new Point(16, 12),
                 Size = new Size(630, 40),
                 ForeColor = Color.FromArgb(70, 80, 95)
@@ -283,7 +283,7 @@ namespace P2PWGAgentGUI
             trayIcon = new NotifyIcon
             {
                 Icon = SystemIcons.Shield,
-                Text = "P2P WG VPN - 未连接",
+                Text = "DF-5C P2P - 未连接",
                 ContextMenuStrip = trayMenu,
                 Visible = true
             };
@@ -296,7 +296,7 @@ namespace P2PWGAgentGUI
             {
                 e.Cancel = true;
                 Hide();
-                trayIcon.ShowBalloonTip(1500, "P2P WG VPN", "已缩小到系统托盘后台运行，双击图标可恢复界面。", ToolTipIcon.Info);
+                trayIcon.ShowBalloonTip(1500, "DF-5C P2P", "已缩小到系统托盘后台运行，双击图标可恢复界面。", ToolTipIcon.Info);
             }
             else
             {
@@ -379,7 +379,7 @@ namespace P2PWGAgentGUI
                 agentProc.BeginOutputReadLine();
                 agentProc.BeginErrorReadLine();
                 UpdateRunningState(true);
-                AppendLog("[GUI] 正在启动内嵌 WireGuard...");
+                AppendLog("[GUI] 正在启动 DF-5C P2P...");
             }
             catch (Exception ex)
             {
@@ -416,7 +416,7 @@ namespace P2PWGAgentGUI
                 btnToggle.Text = "断开 VPN";
                 btnToggle.BackColor = Color.FromArgb(220, 38, 38);
                 trayToggleItem.Text = "断开 VPN";
-                trayIcon.Text = "P2P WG VPN - 运行中";
+                trayIcon.Text = "DF-5C P2P - 运行中";
             }
             else
             {
@@ -425,7 +425,7 @@ namespace P2PWGAgentGUI
                 btnToggle.Text = "连接 VPN";
                 btnToggle.BackColor = Color.FromArgb(37, 99, 235);
                 trayToggleItem.Text = "连接 VPN";
-                trayIcon.Text = "P2P WG VPN - 未连接";
+                trayIcon.Text = "DF-5C P2P - 未连接";
             }
         }
 
@@ -444,7 +444,7 @@ namespace P2PWGAgentGUI
         private void UpdatePeersList(string json)
         {
             string selectedId = lvPeers.SelectedItems.Count > 0 ? lvPeers.SelectedItems[0].Text : null;
-            var objMatches = Regex.Matches(json, "\{[^\{\}]*\}");
+            var objMatches = Regex.Matches(json, @"\{[^\{\}]*\}");
             lvPeers.BeginUpdate();
             lvPeers.Items.Clear();
             foreach (Match m in objMatches)
@@ -459,7 +459,7 @@ namespace P2PWGAgentGUI
                 string pubAddr = !string.IsNullOrEmpty(direct) ? direct : stun;
 
                 string lanText = "";
-                var lanMatch = Regex.Match(obj, "\"lan_addrs\"\s*:\s*\[(.*?)\]");
+                var lanMatch = Regex.Match(obj, "\"lan_addrs\"\\s*:\\s*\\[(.*?)\\]");
                 if (lanMatch.Success)
                 {
                     var items = new List<string>();

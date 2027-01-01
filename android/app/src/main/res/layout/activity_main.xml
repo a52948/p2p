@@ -13,7 +13,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="P2P WG VPN"
+            android:text="DF-5C P2P"
             android:textSize="22sp"
             android:textStyle="bold"
             android:paddingBottom="4dp" />
@@ -21,7 +21,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="已内嵌 WireGuard，无需另装官方 App。连接后自动分配虚拟 IP（10.10.0.x）并同步密钥。"
+            android:text="连接后自动分配虚拟 IP 并建立加密隧道，支持直连与中继自动切换。"
             android:textSize="13sp"
             android:paddingBottom="12dp" />
 

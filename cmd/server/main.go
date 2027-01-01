@@ -33,6 +33,7 @@ type ServerConfig struct {
 }
 
 type PersistedState struct {
+	Token   string                       `json:"token,omitempty"`
 	Subnets map[string]string            `json:"subnets"`
 	IPAlloc map[string]map[string]string `json:"ip_alloc"`
 }
@@ -103,22 +104,30 @@ func (h *Hub) loadState() {
 	if h.stateFile == "" {
 		return
 	}
-	b, err := os.ReadFile(h.stateFile)
-	if err != nil {
-		return
-	}
 	var st PersistedState
-	if err := json.Unmarshal(b, &st); err != nil {
-		log.Printf("[STATE] parse %s failed: %v", h.stateFile, err)
-		return
+	if b, err := os.ReadFile(h.stateFile); err == nil {
+		if err := json.Unmarshal(b, &st); err != nil {
+			log.Printf("[STATE] parse %s failed: %v", h.stateFile, err)
+		} else {
+			if st.Subnets != nil {
+				h.subnets = st.Subnets
+			}
+			if st.IPAlloc != nil {
+				h.ipAlloc = st.IPAlloc
+			}
+			log.Printf("[STATE] loaded %d custom network subnets from %s", len(h.subnets), h.stateFile)
+		}
 	}
-	if st.Subnets != nil {
-		h.subnets = st.Subnets
+
+	if h.token != "" {
+		if h.token != st.Token {
+			h.saveStateLocked()
+			log.Printf("[STATE] saved token to %s", h.stateFile)
+		}
+	} else if st.Token != "" {
+		h.token = st.Token
+		log.Printf("[STATE] loaded saved token from %s", h.stateFile)
 	}
-	if st.IPAlloc != nil {
-		h.ipAlloc = st.IPAlloc
-	}
-	log.Printf("[STATE] loaded %d custom network subnets from %s", len(h.subnets), h.stateFile)
 }
 
 func (h *Hub) saveStateLocked() {
@@ -126,6 +135,7 @@ func (h *Hub) saveStateLocked() {
 		return
 	}
 	st := PersistedState{
+		Token:   h.token,
 		Subnets: h.subnets,
 		IPAlloc: h.ipAlloc,
 	}

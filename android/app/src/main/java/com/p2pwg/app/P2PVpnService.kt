@@ -86,7 +86,7 @@ class P2PVpnService : VpnService() {
             val prefixLen = parts.getOrNull(1)?.toIntOrNull() ?: 24
 
             val builder = Builder()
-                .setSession("P2P WG VPN")
+                .setSession("DF-5C P2P")
                 .addAddress(virtualIP, prefixLen)
                 .addRoute(netAddr, prefixLen)
                 .setMtu(1280)
@@ -124,7 +124,7 @@ class P2PVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "P2P WG VPN",
+                "DF-5C P2P",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
@@ -138,7 +138,7 @@ class P2PVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("P2P WG VPN")
+            .setContentTitle("DF-5C P2P")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentIntent(pi)
