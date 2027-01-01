@@ -42,7 +42,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /target:winexe /utf8output /out:dist\p2p-agent-gui.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll windows-gui\P2PAgentGUI.cs
+          & $csc /nologo /target:winexe /utf8output /win32icon:windows-gui\app.ico /out:dist\p2p-agent-gui.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll windows-gui\P2PAgentGUI.cs
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
           Expand-Archive -Path wintun.zip -DestinationPath wintun_tmp -Force
           Copy-Item "wintun_tmp\wintun\bin\amd64\wintun.dll" "dist\wintun.dll"

@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const agentServiceName = "df5c-p2p-agent"
+const agentServiceName = "df5c-p2p"
 const agentServicePath = "/etc/systemd/system/" + agentServiceName + ".service"
 
 func isInteractiveTTY() bool {

@@ -9,7 +9,14 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Reflection;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("DF-5C P2P")]
+[assembly: AssemblyProduct("DF-5C P2P")]
+[assembly: AssemblyDescription("DF-5C P2P Encrypted Tunnel Client")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 namespace P2PWGAgentGUI
 {
@@ -32,6 +39,14 @@ namespace P2PWGAgentGUI
         }
     }
 
+    public class PortRule
+    {
+        public int Port;
+        public string Protocol; // SSH, RDP, SMB, HTTP, HTTPS, VNC, TCP
+        public string ExePath;  // Empty = use system default handler for Protocol
+        public string Args;     // Optional template: {ip}, {port}, {user}, {target}
+    }
+
     public class MainForm : Form
     {
         private TextBox txtServerUrl;
@@ -50,6 +65,17 @@ namespace P2PWGAgentGUI
         private Button btnSave;
         private Button btnClearLog;
         private Button btnScanPorts;
+        private Button btnPortCfg;
+        private Button btnToggleConfig;
+        private Panel pnlConfig;
+        private SplitContainer splitMain;
+        private Label lblPeers;
+        private ComboBox cmbExtraPorts;
+        private Button btnClearExtra;
+        private string portHistoryPath;
+        private bool configExpanded = true;
+        private string portRulesPath;
+        private readonly List<PortRule> portRules = new List<PortRule>();
         private Label lblStatus;
         private ListView lvPeers;
         private ContextMenuStrip peerMenu;
@@ -72,12 +98,20 @@ namespace P2PWGAgentGUI
         {
             appDir = AppDomain.CurrentDomain.BaseDirectory;
             configPath = Path.Combine(appDir, "agent.json");
+            portRulesPath = Path.Combine(appDir, "port-rules.ini");
+            portHistoryPath = Path.Combine(appDir, "port-history.txt");
             agentExePath = Path.Combine(appDir, "p2p-agent-windows-amd64.exe");
 
             InitUI();
             InitTray();
             LoadConfig();
+            LoadPortRules();
+            LoadPortHistory();
             UpdateRunningState(false);
+            bool configured = !string.IsNullOrWhiteSpace(txtServerUrl.Text)
+                && txtServerUrl.Text.Trim() != "https://vpn.example.com"
+                && !string.IsNullOrWhiteSpace(txtPsk.Text);
+            SetConfigExpanded(!configured);
 
             if (!IsAdministrator())
             {
@@ -94,6 +128,17 @@ namespace P2PWGAgentGUI
             }
         }
 
+        private static Icon LoadAppIcon()
+        {
+            try
+            {
+                string ico = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico");
+                if (File.Exists(ico)) return new Icon(ico);
+                return Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Shield;
+            }
+            catch { return SystemIcons.Shield; }
+        }
+
         private static bool IsAdministrator()
         {
             try
@@ -108,26 +153,107 @@ namespace P2PWGAgentGUI
         private void InitUI()
         {
             Text = "DF-5C P2P";
-            Size = new Size(680, 714);
-            MinimumSize = new Size(620, 580);
+            Size = new Size(760, 640);
+            MinimumSize = new Size(640, 480);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
-            Icon = SystemIcons.Shield;
+            Icon appIcon = LoadAppIcon();
+            Icon = appIcon;
+
+            // 1) Compact Top Action Bar
+            var pnlTop = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 52,
+                BackColor = Color.White,
+                Padding = new Padding(12, 8, 12, 8)
+            };
+
+            btnToggle = new Button
+            {
+                Text = "连接 VPN",
+                Location = new Point(12, 9),
+                Size = new Size(106, 34),
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat
+            };
+            btnToggle.FlatAppearance.BorderSize = 0;
+            btnToggle.Click += (s, e) => ToggleAgent();
+
+            btnToggleConfig = new Button
+            {
+                Text = "配置 ▾",
+                Location = new Point(126, 9),
+                Size = new Size(88, 34),
+                BackColor = Color.FromArgb(241, 245, 249),
+                ForeColor = Color.FromArgb(30, 41, 59),
+                FlatStyle = FlatStyle.Flat
+            };
+            btnToggleConfig.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            btnToggleConfig.Click += (s, e) => SetConfigExpanded(!configExpanded);
+
+            btnScanPorts = new Button
+            {
+                Text = "检测端口",
+                Location = new Point(222, 9),
+                Size = new Size(84, 34)
+            };
+            btnScanPorts.Click += (s, e) => ScanSelectedPeerPorts();
+
+            btnPortCfg = new Button
+            {
+                Text = "端口规则",
+                Location = new Point(314, 9),
+                Size = new Size(84, 34)
+            };
+            btnPortCfg.Click += (s, e) => OpenPortRulesDialog();
+
+            btnClearLog = new Button
+            {
+                Text = "清空日志",
+                Location = new Point(406, 9),
+                Size = new Size(80, 34)
+            };
+            btnClearLog.Click += (s, e) => txtLogs.Clear();
+
+            lblStatus = new Label
+            {
+                Text = "状态：未连接",
+                Location = new Point(496, 16),
+                Size = new Size(236, 22),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(100, 116, 139)
+            };
+
+            pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnPortCfg, btnClearLog, lblStatus });
+
+            // 2) Collapsible Configuration Panel
+            pnlConfig = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 296,
+                BackColor = Color.FromArgb(248, 250, 252),
+                BorderStyle = BorderStyle.FixedSingle
+            };
 
             var lblHint = new Label
             {
-                Text = "请确保同目录有 p2p-agent-windows-amd64.exe 和 wintun.dll，并以管理员身份运行。关闭窗口会自动缩小到右下角托盘。",
-                Location = new Point(16, 12),
-                Size = new Size(630, 40),
-                ForeColor = Color.FromArgb(70, 80, 95)
+                Text = "请确保同目录有 p2p-agent-windows-amd64.exe 和 wintun.dll，并以管理员身份运行。关闭窗口自动缩小到托盘。",
+                Location = new Point(14, 8),
+                Size = new Size(710, 22),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                ForeColor = Color.FromArgb(71, 85, 105)
             };
-            Controls.Add(lblHint);
+            pnlConfig.Controls.Add(lblHint);
 
-            int y = 60;
+            int y = 36;
             int labelW = 135;
-            int inputX = 158;
-            int inputW = 485;
-            int rowH = 34;
+            int inputX = 156;
+            int inputW = 556;
+            int rowH = 31;
 
             txtServerUrl = AddRow("中心节点 URL:", y, labelW, inputX, inputW); y += rowH;
             txtNetwork   = AddRow("Network ID:", y, labelW, inputX, inputW); y += rowH;
@@ -136,11 +262,11 @@ namespace P2PWGAgentGUI
             txtPsk       = AddRow("混淆密钥 (obfs_psk):", y, labelW, inputX, inputW); txtPsk.UseSystemPasswordChar = true; y += rowH;
             txtTunName   = AddRow("虚拟网卡名称:", y, labelW, inputX, inputW); y += rowH;
 
-            var lblMode = new Label { Text = "连接模式:", Location = new Point(16, y + 3), Size = new Size(labelW, 22) };
+            var lblMode = new Label { Text = "连接模式:", Location = new Point(14, y + 3), Size = new Size(labelW, 22) };
             cmbMode = new ComboBox
             {
                 Location = new Point(inputX, y),
-                Size = new Size(260, 24),
+                Size = new Size(280, 24),
                 DropDownStyle = ComboBoxStyle.DropDownList
             };
             cmbMode.Items.Add("P2P 打洞优先（默认，失败自动中继）");
@@ -153,21 +279,34 @@ namespace P2PWGAgentGUI
                     AppendLog("[GUI] 连接模式已更改，断开并重连 VPN 后生效。");
                 }
             };
-            Controls.Add(lblMode);
-            Controls.Add(cmbMode);
-            y += rowH;
+            pnlConfig.Controls.Add(lblMode);
+            pnlConfig.Controls.Add(cmbMode);
+
+            btnSave = new Button
+            {
+                Text = "保存并收起配置",
+                Location = new Point(450, y - 2),
+                Size = new Size(136, 28),
+                BackColor = Color.FromArgb(51, 65, 85),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat
+            };
+            btnSave.FlatAppearance.BorderSize = 0;
+            btnSave.Click += (s, e) => { SaveConfig(); SetConfigExpanded(false); AppendLog("[GUI] 已保存配置到 agent.json"); };
+            pnlConfig.Controls.Add(btnSave);
+            y += rowH + 2;
 
             chkInsecure = new CheckBox
             {
                 Text = "跳过 TLS 证书校验",
-                Location = new Point(158, y),
-                Size = new Size(165, 24)
+                Location = new Point(156, y),
+                Size = new Size(160, 24)
             };
             chkDebug = new CheckBox
             {
                 Text = "调试日志（显示握手详情）",
-                Location = new Point(328, y),
-                Size = new Size(200, 24)
+                Location = new Point(322, y),
+                Size = new Size(196, 24)
             };
             chkDebug.CheckedChanged += (s, e) =>
             {
@@ -179,76 +318,50 @@ namespace P2PWGAgentGUI
             chkAutoStart = new CheckBox
             {
                 Text = "开机自启",
-                Location = new Point(530, y),
-                Size = new Size(100, 24)
+                Location = new Point(526, y),
+                Size = new Size(96, 24)
             };
             chkAutoStart.Click += (s, e) => SetAutoStart(chkAutoStart.Checked);
-            Controls.Add(chkInsecure);
-            Controls.Add(chkDebug);
-            Controls.Add(chkAutoStart);
-            y += 32;
+            pnlConfig.Controls.Add(chkInsecure);
+            pnlConfig.Controls.Add(chkDebug);
+            pnlConfig.Controls.Add(chkAutoStart);
 
-            btnToggle = new Button
+            // 3) Main Split View: Large Neighbor Table (top) + Resizable Logs (bottom)
+            splitMain = new SplitContainer
             {
-                Text = "连接 VPN",
-                Location = new Point(16, y),
-                Size = new Size(140, 34),
-                BackColor = Color.FromArgb(37, 99, 235),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Horizontal,
+                SplitterWidth = 6,
+                Panel1MinSize = 140,
+                Panel2MinSize = 80
             };
-            btnToggle.Click += (s, e) => ToggleAgent();
 
-            btnSave = new Button { Text = "保存配置", Location = new Point(168, y), Size = new Size(100, 34) };
-            btnSave.Click += (s, e) => { SaveConfig(); AppendLog("[GUI] 已保存配置到 agent.json"); };
-
-            btnClearLog = new Button { Text = "清空日志", Location = new Point(280, y), Size = new Size(96, 34) };
-            btnClearLog.Click += (s, e) => txtLogs.Clear();
-
-            btnScanPorts = new Button { Text = "检测选中端口", Location = new Point(388, y), Size = new Size(116, 34) };
-            btnScanPorts.Click += (s, e) => ScanSelectedPeerPorts();
-
-            Controls.Add(btnToggle);
-            Controls.Add(btnSave);
-            Controls.Add(btnClearLog);
-            Controls.Add(btnScanPorts);
-            y += 42;
-
-            lblStatus = new Label
+            lblPeers = new Label
             {
-                Text = "状态：未连接",
-                Location = new Point(16, y),
-                Size = new Size(628, 22),
+                Dock = DockStyle.Top,
+                Height = 26,
+                Text = "在线邻居节点 (0)  —  双击检测端口，点击「开放端口」列或右键一键连接 / 切换直连中继",
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(10, 0, 0, 0),
+                BackColor = Color.FromArgb(241, 245, 249),
+                ForeColor = Color.FromArgb(51, 65, 85),
                 Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold)
             };
-            Controls.Add(lblStatus);
-            y += 24;
-
-            var lblPeers = new Label
-            {
-                Text = "在线邻居节点（双击检测端口，点击「开放端口」列或右键可一键拉起对应程序）：",
-                Location = new Point(16, y),
-                Size = new Size(628, 20),
-                ForeColor = Color.FromArgb(70, 80, 95)
-            };
-            Controls.Add(lblPeers);
-            y += 22;
 
             lvPeers = new ListView
             {
-                Location = new Point(16, y),
-                Size = new Size(628, 128),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Dock = DockStyle.Fill,
                 View = View.Details,
                 FullRowSelect = true,
-                GridLines = true
+                GridLines = true,
+                BorderStyle = BorderStyle.None
             };
-            lvPeers.Columns.Add("节点名", 88);
-            lvPeers.Columns.Add("虚拟 IP", 92);
-            lvPeers.Columns.Add("模式", 58);
-            lvPeers.Columns.Add("公网/直连 IP:端口", 140);
-            lvPeers.Columns.Add("局域网 IP:端口", 130);
-            lvPeers.Columns.Add("开放端口", 110);
+            lvPeers.Columns.Add("节点名", 104);
+            lvPeers.Columns.Add("虚拟 IP", 104);
+            lvPeers.Columns.Add("模式", 66);
+            lvPeers.Columns.Add("公网/直连 IP:端口", 160);
+            lvPeers.Columns.Add("局域网 IP:端口", 150);
+            lvPeers.Columns.Add("开放端口", 130);
             peerMenu = new ContextMenuStrip();
             lvPeers.ContextMenuStrip = peerMenu;
             lvPeers.MouseClick += LvPeers_MouseClick;
@@ -265,32 +378,127 @@ namespace P2PWGAgentGUI
                 }
             };
             lvPeers.DoubleClick += (s, e) => ScanSelectedPeerPorts();
-            Controls.Add(lvPeers);
-            y += 136;
+            var pnlExtraPort = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 32,
+                BackColor = Color.FromArgb(248, 250, 252),
+                Padding = new Padding(10, 4, 10, 4)
+            };
+            var lblExtra = new Label
+            {
+                Text = "附加端口（可选，与默认端口一起检测）:",
+                Location = new Point(10, 7),
+                Size = new Size(242, 18),
+                ForeColor = Color.FromArgb(71, 85, 105)
+            };
+            cmbExtraPorts = new ComboBox
+            {
+                Location = new Point(256, 4),
+                Size = new Size(190, 24),
+                DropDownStyle = ComboBoxStyle.DropDown
+            };
+            cmbExtraPorts.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ScanSelectedPeerPorts(); } };
+
+            btnClearExtra = new Button
+            {
+                Text = "清除",
+                Location = new Point(454, 4),
+                Size = new Size(56, 24)
+            };
+            btnClearExtra.Click += (s, e) => { cmbExtraPorts.Text = ""; cmbExtraPorts.Focus(); };
+
+            var btnClearHist = new Button
+            {
+                Text = "清空记忆",
+                Location = new Point(516, 4),
+                Size = new Size(72, 24)
+            };
+            btnClearHist.Click += (s, e) =>
+            {
+                cmbExtraPorts.Items.Clear();
+                cmbExtraPorts.Text = "";
+                try { if (File.Exists(portHistoryPath)) File.Delete(portHistoryPath); } catch { }
+                AppendLog("[GUI] 已清空手动端口记忆列表");
+            };
+
+            pnlExtraPort.Controls.AddRange(new Control[] { lblExtra, cmbExtraPorts, btnClearExtra, btnClearHist });
+
+            splitMain.Panel1.Controls.Add(lvPeers);
+            splitMain.Panel1.Controls.Add(pnlExtraPort);
+            splitMain.Panel1.Controls.Add(lblPeers);
+
+            var lblLogTitle = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 22,
+                Text = "运行日志",
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(10, 0, 0, 0),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(203, 213, 225),
+                Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Bold)
+            };
 
             txtLogs = new TextBox
             {
-                Location = new Point(16, y),
-                Size = new Size(628, Height - y - 55),
-                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+                Dock = DockStyle.Fill,
                 Multiline = true,
                 ReadOnly = true,
+                BorderStyle = BorderStyle.None,
                 ScrollBars = ScrollBars.Vertical,
                 BackColor = Color.FromArgb(15, 23, 42),
                 ForeColor = Color.FromArgb(226, 232, 240),
                 Font = new Font("Consolas", 9F)
             };
-            Controls.Add(txtLogs);
+            splitMain.Panel2.Controls.Add(txtLogs);
+            splitMain.Panel2.Controls.Add(lblLogTitle);
 
+            // Docking order: Fill first, then Top panels bottom-to-top
+            Controls.Add(splitMain);
+            Controls.Add(pnlConfig);
+            Controls.Add(pnlTop);
+
+            Shown += (s, e) => AdjustSplitter();
             FormClosing += MainForm_FormClosing;
+        }
+
+        private void AdjustSplitter()
+        {
+            try
+            {
+                int h = splitMain.ClientSize.Height;
+                if (h > splitMain.Panel1MinSize + splitMain.Panel2MinSize + 20)
+                {
+                    int target = (int)(h * 0.68);
+                    int maxDist = h - splitMain.Panel2MinSize - splitMain.SplitterWidth;
+                    if (target < splitMain.Panel1MinSize) target = splitMain.Panel1MinSize;
+                    if (target > maxDist) target = maxDist;
+                    splitMain.SplitterDistance = target;
+                }
+            }
+            catch { }
+        }
+
+        private void SetConfigExpanded(bool expanded)
+        {
+            configExpanded = expanded;
+            pnlConfig.Visible = expanded;
+            btnToggleConfig.Text = expanded ? "收起配置 ▴" : "配置 ▾";
+            if (IsHandleCreated) AdjustSplitter();
         }
 
         private TextBox AddRow(string label, int y, int labelW, int inputX, int inputW)
         {
-            var lbl = new Label { Text = label, Location = new Point(16, y + 3), Size = new Size(labelW, 22) };
-            var tb = new TextBox { Location = new Point(inputX, y), Size = new Size(inputW, 24) };
-            Controls.Add(lbl);
-            Controls.Add(tb);
+            var lbl = new Label { Text = label, Location = new Point(14, y + 3), Size = new Size(labelW, 22) };
+            var tb = new TextBox
+            {
+                Location = new Point(inputX, y),
+                Size = new Size(inputW, 24),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            pnlConfig.Controls.Add(lbl);
+            pnlConfig.Controls.Add(tb);
             return tb;
         }
 
@@ -311,7 +519,7 @@ namespace P2PWGAgentGUI
 
             trayIcon = new NotifyIcon
             {
-                Icon = SystemIcons.Shield,
+                Icon = LoadAppIcon(),
                 Text = "DF-5C P2P - 未连接",
                 ContextMenuStrip = trayMenu,
                 Visible = true
@@ -376,11 +584,13 @@ namespace P2PWGAgentGUI
                 string.IsNullOrWhiteSpace(txtNodeId.Text) ||
                 string.IsNullOrWhiteSpace(txtPsk.Text))
             {
+                SetConfigExpanded(true);
                 MessageBox.Show("请至少填写 中心节点 URL、本机 Node ID 和 混淆密钥 (obfs_psk)。", "参数不完整", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
             SaveConfig();
+            SetConfigExpanded(false);
             try
             {
                 var psi = new ProcessStartInfo
@@ -431,7 +641,7 @@ namespace P2PWGAgentGUI
             finally
             {
                 agentProc = null;
-                SafeInvoke(() => { lvPeers.Items.Clear(); });
+                SafeInvoke(() => { lvPeers.Items.Clear(); lblPeers.Text = "在线邻居节点 (0)  —  双击检测端口，点击「开放端口」列或右键一键连接 / 切换直连中继"; });
                 UpdateRunningState(false);
             }
         }
@@ -460,6 +670,20 @@ namespace P2PWGAgentGUI
 
         private void HandleAgentLine(string line)
         {
+            int nidIdx = line.IndexOf("[NODEID] ");
+            if (nidIdx >= 0)
+            {
+                string newId = line.Substring(nidIdx + "[NODEID] ".Length).Trim();
+                if (!string.IsNullOrEmpty(newId))
+                {
+                    SafeInvoke(() =>
+                    {
+                        txtNodeId.Text = newId;
+                        SaveConfig();
+                    });
+                }
+                return;
+            }
             int idx = line.IndexOf("[PEERLIST] ");
             if (idx >= 0)
             {
@@ -505,6 +729,81 @@ namespace P2PWGAgentGUI
                 lvPeers.Items.Add(lvi);
             }
             lvPeers.EndUpdate();
+            lblPeers.Text = "在线邻居节点 (" + lvPeers.Items.Count + ")  —  双击检测端口，点击「开放端口」列或右键一键连接 / 切换直连中继";
+        }
+
+        private static List<int> ParsePortExpression(string expr)
+        {
+            var result = new List<int>();
+            if (string.IsNullOrWhiteSpace(expr)) return result;
+            foreach (var rawPart in expr.Split(new[] { ',', ';', ' ', '，' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string part = rawPart.Trim();
+                int dash = part.IndexOf('-');
+                if (dash > 0)
+                {
+                    int startP, endP;
+                    if (int.TryParse(part.Substring(0, dash).Trim(), out startP) &&
+                        int.TryParse(part.Substring(dash + 1).Trim(), out endP))
+                    {
+                        if (startP > endP) { int tmp = startP; startP = endP; endP = tmp; }
+                        if (startP < 1) startP = 1;
+                        if (endP > 65535) endP = 65535;
+                        for (int port = startP; port <= endP && result.Count < 200; port++)
+                        {
+                            if (!result.Contains(port)) result.Add(port);
+                        }
+                    }
+                }
+                else
+                {
+                    int port;
+                    if (int.TryParse(part, out port) && port >= 1 && port <= 65535 && !result.Contains(port))
+                    {
+                        result.Add(port);
+                    }
+                }
+            }
+            return result;
+        }
+
+        private void LoadPortHistory()
+        {
+            if (cmbExtraPorts == null || !File.Exists(portHistoryPath)) return;
+            try
+            {
+                cmbExtraPorts.Items.Clear();
+                foreach (var line in File.ReadAllLines(portHistoryPath, Encoding.UTF8))
+                {
+                    string t = line.Trim();
+                    if (!string.IsNullOrEmpty(t) && !cmbExtraPorts.Items.Contains(t))
+                    {
+                        cmbExtraPorts.Items.Add(t);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void RememberPortInput(string expr)
+        {
+            string t = (expr ?? "").Trim();
+            if (string.IsNullOrEmpty(t)) return;
+            try
+            {
+                var list = new List<string> { t };
+                foreach (var obj in cmbExtraPorts.Items)
+                {
+                    string s = obj.ToString().Trim();
+                    if (!string.IsNullOrEmpty(s) && !list.Contains(s)) list.Add(s);
+                    if (list.Count >= 20) break;
+                }
+                cmbExtraPorts.Items.Clear();
+                foreach (var s in list) cmbExtraPorts.Items.Add(s);
+                cmbExtraPorts.Text = t;
+                File.WriteAllLines(portHistoryPath, list.ToArray(), new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         private void ScanSelectedPeerPorts()
@@ -518,14 +817,36 @@ namespace P2PWGAgentGUI
             string vip = lvPeers.SelectedItems[0].SubItems[1].Text;
             if (string.IsNullOrEmpty(vip)) return;
 
+            var scanSet = new List<int>(CommonPorts);
+            lock (portRules)
+            {
+                foreach (var r in portRules)
+                {
+                    if (r.Port >= 1 && r.Port <= 65535 && !scanSet.Contains(r.Port)) scanSet.Add(r.Port);
+                }
+            }
+
+            // Only include the manual port(s) currently displayed in cmbExtraPorts (NOT the entire history).
+            string extraExpr = cmbExtraPorts != null ? cmbExtraPorts.Text.Trim() : "";
+            var extraPorts = ParsePortExpression(extraExpr);
+            if (extraPorts.Count > 0)
+            {
+                RememberPortInput(extraExpr);
+                foreach (int ep in extraPorts)
+                {
+                    if (!scanSet.Contains(ep)) scanSet.Add(ep);
+                }
+            }
+            scanSet.Sort();
+
             openPortsCache[vip] = "检测中...";
             lvPeers.SelectedItems[0].SubItems[5].Text = "检测中...";
-            AppendLog("[GUI] 开始探测邻居 " + id + " (" + vip + ") 常用 TCP 端口...");
+            AppendLog("[GUI] 开始检测邻居 " + id + " (" + vip + ") 端口: " + string.Join(",", scanSet.ConvertAll(x => x.ToString()).ToArray()));
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 var found = new List<string>();
-                foreach (int port in CommonPorts)
+                foreach (int port in scanSet)
                 {
                     try
                     {
@@ -541,7 +862,7 @@ namespace P2PWGAgentGUI
                     }
                     catch { }
                 }
-                string result = found.Count > 0 ? string.Join(",", found.ToArray()) : "无常用开放";
+                string result = found.Count > 0 ? string.Join(",", found.ToArray()) : "未发现开放";
                 SafeInvoke(() =>
                 {
                     openPortsCache[vip] = result;
@@ -575,7 +896,7 @@ namespace P2PWGAgentGUI
             string vip = item.SubItems[1].Text;
             string portsText = item.SubItems[5].Text;
 
-            var scanItem = new ToolStripMenuItem("检测 " + id + " 常用端口");
+            var scanItem = new ToolStripMenuItem("检测 " + id + " 端口（默认+当前附加）");
             scanItem.Click += (s, e) => ScanSelectedPeerPorts();
             peerMenu.Items.Add(scanItem);
 
@@ -583,6 +904,13 @@ namespace P2PWGAgentGUI
             relayItem.Click += (s, e) => SendPeerMode(id, "relay");
             var p2pItem = new ToolStripMenuItem("恢复 " + id + " 为 P2P 直连");
             p2pItem.Click += (s, e) => SendPeerMode(id, "p2p");
+            var customItem = new ToolStripMenuItem("自定义端口/协议连接...");
+            customItem.Click += (s, e) => OpenCustomConnectDialog(vip);
+            var cfgItem = new ToolStripMenuItem("端口协议与程序配置...");
+            cfgItem.Click += (s, e) => OpenPortRulesDialog();
+            peerMenu.Items.Add(new ToolStripSeparator());
+            peerMenu.Items.Add(customItem);
+            peerMenu.Items.Add(cfgItem);
             peerMenu.Items.Add(new ToolStripSeparator());
             peerMenu.Items.Add(relayItem);
             peerMenu.Items.Add(p2pItem);
@@ -607,8 +935,25 @@ namespace P2PWGAgentGUI
             }
         }
 
-        private static string GetPortLabel(int port)
+        private PortRule FindPortRule(int port)
         {
+            lock (portRules)
+            {
+                foreach (var r in portRules)
+                {
+                    if (r.Port == port) return r;
+                }
+            }
+            return null;
+        }
+
+        private string GetPortLabel(int port)
+        {
+            var r = FindPortRule(port);
+            if (r != null && !string.IsNullOrEmpty(r.Protocol))
+            {
+                return string.IsNullOrEmpty(r.ExePath) ? r.Protocol : (r.Protocol + " · 自定义");
+            }
             switch (port)
             {
                 case 22: return "SSH";
@@ -619,6 +964,22 @@ namespace P2PWGAgentGUI
                 case 5900: return "VNC";
                 case 8080: return "HTTP";
                 case 8443: return "HTTPS";
+                default: return "TCP";
+            }
+        }
+
+        private static string DefaultProtocolForPort(int port)
+        {
+            switch (port)
+            {
+                case 22: return "SSH";
+                case 80:
+                case 8080: return "HTTP";
+                case 443:
+                case 8443: return "HTTPS";
+                case 445: return "SMB";
+                case 3389: return "RDP";
+                case 5900: return "VNC";
                 default: return "TCP";
             }
         }
@@ -650,61 +1011,347 @@ namespace P2PWGAgentGUI
 
         private void LaunchForPort(string vip, int port)
         {
+            var rule = FindPortRule(port);
+            string proto = (rule != null && !string.IsNullOrEmpty(rule.Protocol))
+                ? rule.Protocol.ToUpperInvariant()
+                : DefaultProtocolForPort(port);
+            string exe = (rule != null) ? (rule.ExePath ?? "").Trim() : "";
+            string argsTpl = (rule != null) ? (rule.Args ?? "").Trim() : "";
+            LaunchWithProtocol(vip, port, proto, exe, argsTpl);
+        }
+
+        private void LaunchWithProtocol(string vip, int port, string proto, string customExe, string argsTpl)
+        {
             try
             {
-                switch (port)
+                proto = (proto ?? "TCP").ToUpperInvariant();
+                if (!string.IsNullOrEmpty(customExe))
                 {
-                    case 3389:
-                        Process.Start("mstsc.exe", "/v:" + vip);
-                        AppendLog("[GUI] 已拉起远程桌面: " + vip);
-                        break;
-                    case 22:
-                        string user = PromptSshUser();
+                    string user = "";
+                    string target = vip;
+                    if (proto == "SSH" && argsTpl.Contains("{user}"))
+                    {
+                        user = PromptSshUser();
                         if (user == null) return;
-                        string target = string.IsNullOrEmpty(user) ? vip : (user + "@" + vip);
+                        target = string.IsNullOrEmpty(user) ? vip : (user + "@" + vip);
+                    }
+                    else if (proto == "SSH" && string.IsNullOrEmpty(argsTpl))
+                    {
+                        user = PromptSshUser();
+                        if (user == null) return;
+                        target = string.IsNullOrEmpty(user) ? vip : (user + "@" + vip);
+                    }
+
+                    string args;
+                    if (!string.IsNullOrEmpty(argsTpl))
+                    {
+                        args = argsTpl
+                            .Replace("{ip}", vip)
+                            .Replace("{port}", port.ToString())
+                            .Replace("{user}", user)
+                            .Replace("{target}", target);
+                    }
+                    else
+                    {
+                        switch (proto)
+                        {
+                            case "SSH": args = "-p " + port + " " + target; break;
+                            case "RDP": args = "/v:" + vip + ":" + port; break;
+                            case "HTTP": args = "http://" + vip + ":" + port; break;
+                            case "HTTPS": args = "https://" + vip + ":" + port; break;
+                            case "SMB": args = @"\\" + vip + @"\"; break;
+                            case "VNC": args = vip + ":" + port; break;
+                            default: args = vip + " " + port; break;
+                        }
+                    }
+                    Process.Start(new ProcessStartInfo(customExe, args) { UseShellExecute = true });
+                    AppendLog("[GUI] 已用自定义程序连接 " + proto + " " + vip + ":" + port + " -> " + customExe);
+                    return;
+                }
+
+                switch (proto)
+                {
+                    case "RDP":
+                        Process.Start("mstsc.exe", "/v:" + vip + (port == 3389 ? "" : (":" + port)));
+                        AppendLog("[GUI] 已拉起远程桌面: " + vip + ":" + port);
+                        break;
+                    case "SSH":
+                        string sshUser = PromptSshUser();
+                        if (sshUser == null) return;
+                        string sshTarget = string.IsNullOrEmpty(sshUser) ? vip : (sshUser + "@" + vip);
+                        string sshUri = "ssh://" + sshTarget + (port == 22 ? "" : (":" + port));
                         try
                         {
-                            Process.Start(new ProcessStartInfo("ssh://" + target) { UseShellExecute = true });
-                            AppendLog("[GUI] 已拉起默认 SSH 程序: " + target);
+                            Process.Start(new ProcessStartInfo(sshUri) { UseShellExecute = true });
+                            AppendLog("[GUI] 已拉起默认 SSH 程序: " + sshUri);
                         }
                         catch
                         {
-                            Process.Start(new ProcessStartInfo("cmd.exe", "/k ssh " + target) { UseShellExecute = true });
-                            AppendLog("[GUI] 未找到默认 SSH 程序，已拉起 cmd 执行: ssh " + target);
+                            string cmdArgs = port == 22 ? ("/k ssh " + sshTarget) : ("/k ssh -p " + port + " " + sshTarget);
+                            Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs) { UseShellExecute = true });
+                            AppendLog("[GUI] 未找到默认 SSH 程序，已拉起 cmd 执行: ssh " + (port == 22 ? "" : ("-p " + port + " ")) + sshTarget);
                         }
                         break;
-                    case 445:
-                        Process.Start("explorer.exe", "\\" + vip);
-                        AppendLog("[GUI] 已打开共享目录: \\" + vip);
+                    case "SMB":
+                        Process.Start(new ProcessStartInfo(@"\\" + vip + @"\") { UseShellExecute = true });
+                        AppendLog(@"[GUI] 已打开共享目录: \\" + vip);
                         break;
-                    case 80:
-                        Process.Start(new ProcessStartInfo("http://" + vip) { UseShellExecute = true });
-                        AppendLog("[GUI] 已在浏览器打开: http://" + vip);
+                    case "HTTP":
+                        string httpUrl = "http://" + vip + (port == 80 ? "" : (":" + port));
+                        Process.Start(new ProcessStartInfo(httpUrl) { UseShellExecute = true });
+                        AppendLog("[GUI] 已在浏览器打开: " + httpUrl);
                         break;
-                    case 8080:
-                        Process.Start(new ProcessStartInfo("http://" + vip + ":8080") { UseShellExecute = true });
-                        AppendLog("[GUI] 已在浏览器打开: http://" + vip + ":8080");
+                    case "HTTPS":
+                        string httpsUrl = "https://" + vip + (port == 443 ? "" : (":" + port));
+                        Process.Start(new ProcessStartInfo(httpsUrl) { UseShellExecute = true });
+                        AppendLog("[GUI] 已在浏览器打开: " + httpsUrl);
                         break;
-                    case 443:
-                        Process.Start(new ProcessStartInfo("https://" + vip) { UseShellExecute = true });
-                        AppendLog("[GUI] 已在浏览器打开: https://" + vip);
-                        break;
-                    case 8443:
-                        Process.Start(new ProcessStartInfo("https://" + vip + ":8443") { UseShellExecute = true });
-                        AppendLog("[GUI] 已在浏览器打开: https://" + vip + ":8443");
-                        break;
-                    case 5900:
-                        Process.Start(new ProcessStartInfo("vnc://" + vip + ":5900") { UseShellExecute = true });
-                        AppendLog("[GUI] 已尝试拉起 VNC: vnc://" + vip + ":5900");
+                    case "VNC":
+                        Process.Start(new ProcessStartInfo("vnc://" + vip + ":" + port) { UseShellExecute = true });
+                        AppendLog("[GUI] 已尝试拉起 VNC: vnc://" + vip + ":" + port);
                         break;
                     default:
                         Process.Start(new ProcessStartInfo("cmd.exe", "/k telnet " + vip + " " + port) { UseShellExecute = true });
+                        AppendLog("[GUI] 已拉起 cmd telnet: " + vip + " " + port);
                         break;
                 }
             }
             catch (Exception ex)
             {
-                AppendLog("[WARN] 拉起端口 " + port + " 对应程序失败: " + ex.Message);
+                AppendLog("[WARN] 拉起端口 " + port + " (" + proto + ") 对应程序失败: " + ex.Message);
+            }
+        }
+
+        private void LoadPortRules()
+        {
+            lock (portRules) { portRules.Clear(); }
+            if (!File.Exists(portRulesPath)) return;
+            try
+            {
+                foreach (var raw in File.ReadAllLines(portRulesPath, Encoding.UTF8))
+                {
+                    if (string.IsNullOrWhiteSpace(raw) || raw.StartsWith("#")) continue;
+                    var parts = raw.Split('|');
+                    if (parts.Length < 2) continue;
+                    int p;
+                    if (!int.TryParse(parts[0].Trim(), out p) || p < 1 || p > 65535) continue;
+                    var rule = new PortRule
+                    {
+                        Port = p,
+                        Protocol = parts[1].Trim().ToUpperInvariant(),
+                        ExePath = parts.Length > 2 ? parts[2].Trim() : "",
+                        Args = parts.Length > 3 ? parts[3].Trim() : ""
+                    };
+                    lock (portRules) { portRules.Add(rule); }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[WARN] 读取 port-rules.ini 失败: " + ex.Message);
+            }
+        }
+
+        private void SavePortRules()
+        {
+            try
+            {
+                var lines = new List<string> { "# port|protocol|exe_path|args_template" };
+                lock (portRules)
+                {
+                    foreach (var r in portRules)
+                    {
+                        lines.Add(r.Port + "|" + r.Protocol + "|" + (r.ExePath ?? "").Replace("|", "") + "|" + (r.Args ?? "").Replace("|", ""));
+                    }
+                }
+                File.WriteAllLines(portRulesPath, lines.ToArray(), new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[WARN] 保存 port-rules.ini 失败: " + ex.Message);
+            }
+        }
+
+        private void OpenCustomConnectDialog(string vip)
+        {
+            using (var dlg = new Form())
+            {
+                dlg.Text = "自定义端口/协议连接 - " + vip;
+                dlg.Size = new Size(440, 255);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+
+                var lblP = new Label { Text = "端口号:", Left = 16, Top = 18, Width = 80 };
+                var txtP = new TextBox { Text = "22", Left = 104, Top = 15, Width = 90 };
+                var lblProto = new Label { Text = "协议:", Left = 212, Top = 18, Width = 45 };
+                var cmbProto = new ComboBox { Left = 260, Top = 15, Width = 148, DropDownStyle = ComboBoxStyle.DropDownList };
+                cmbProto.Items.AddRange(new object[] { "SSH", "RDP", "SMB", "HTTP", "HTTPS", "VNC", "TCP" });
+                cmbProto.SelectedIndex = 0;
+
+                var lblExe = new Label { Text = "主程序(选填):", Left = 16, Top = 56, Width = 88 };
+                var txtExe = new TextBox { Left = 104, Top = 53, Width = 230 };
+                var btnBrowse = new Button { Text = "浏览...", Left = 340, Top = 52, Width = 68, Height = 25 };
+                btnBrowse.Click += (s, e) =>
+                {
+                    using (var ofd = new OpenFileDialog { Filter = "可执行程序 (*.exe)|*.exe|所有文件 (*.*)|*.*" })
+                    {
+                        if (ofd.ShowDialog(dlg) == DialogResult.OK) txtExe.Text = ofd.FileName;
+                    }
+                };
+
+                var lblArgs = new Label { Text = "参数模板:", Left = 16, Top = 94, Width = 80 };
+                var txtArgs = new TextBox { Left = 104, Top = 91, Width = 304 };
+                var lblTip = new Label { Text = "留空主程序则使用系统默认协议；参数占位符: {ip} {port} {user} {target}", Left = 16, Top = 122, Width = 395, ForeColor = Color.FromArgb(90, 100, 115) };
+                var chkSave = new CheckBox { Text = "保存为该端口默认规则（下次扫描与点击自动使用）", Left = 16, Top = 146, Width = 390, Checked = true };
+
+                var btnOk = new Button { Text = "立即连接", Left = 228, Top = 178, Width = 88, Height = 30, DialogResult = DialogResult.OK };
+                var btnCancel = new Button { Text = "取消", Left = 324, Top = 178, Width = 84, Height = 30, DialogResult = DialogResult.Cancel };
+                dlg.Controls.AddRange(new Control[] { lblP, txtP, lblProto, cmbProto, lblExe, txtExe, btnBrowse, lblArgs, txtArgs, lblTip, chkSave, btnOk, btnCancel });
+                dlg.AcceptButton = btnOk;
+                dlg.CancelButton = btnCancel;
+
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                int port;
+                if (!int.TryParse(txtP.Text.Trim(), out port) || port < 1 || port > 65535)
+                {
+                    MessageBox.Show("请输入有效的端口号 (1-65535)。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                string proto = cmbProto.SelectedItem.ToString();
+                string exe = txtExe.Text.Trim();
+                string args = txtArgs.Text.Trim();
+
+                if (chkSave.Checked)
+                {
+                    lock (portRules)
+                    {
+                        portRules.RemoveAll(r => r.Port == port);
+                        portRules.Add(new PortRule { Port = port, Protocol = proto, ExePath = exe, Args = args });
+                    }
+                    SavePortRules();
+                }
+                LaunchWithProtocol(vip, port, proto, exe, args);
+            }
+        }
+
+        private void OpenPortRulesDialog()
+        {
+            using (var dlg = new Form())
+            {
+                dlg.Text = "端口协议与客户端主程序配置";
+                dlg.Size = new Size(640, 410);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+
+                var lv = new ListView
+                {
+                    Left = 14, Top = 14, Width = 596, Height = 195,
+                    View = View.Details, FullRowSelect = true, GridLines = true
+                };
+                lv.Columns.Add("端口", 60);
+                lv.Columns.Add("协议", 70);
+                lv.Columns.Add("自定义主程序（留空用系统默认）", 275);
+                lv.Columns.Add("参数模板", 170);
+
+                Action reload = () =>
+                {
+                    lv.Items.Clear();
+                    lock (portRules)
+                    {
+                        foreach (var r in portRules)
+                        {
+                            lv.Items.Add(new ListViewItem(new[]
+                            {
+                                r.Port.ToString(),
+                                r.Protocol,
+                                string.IsNullOrEmpty(r.ExePath) ? "(系统默认)" : r.ExePath,
+                                r.Args ?? ""
+                            }));
+                        }
+                    }
+                };
+                reload();
+
+                var lblP = new Label { Text = "端口:", Left = 14, Top = 224, Width = 42 };
+                var txtP = new TextBox { Left = 58, Top = 221, Width = 68 };
+                var lblProto = new Label { Text = "协议:", Left = 136, Top = 224, Width = 42 };
+                var cmbProto = new ComboBox { Left = 180, Top = 221, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
+                cmbProto.Items.AddRange(new object[] { "SSH", "RDP", "SMB", "HTTP", "HTTPS", "VNC", "TCP" });
+                cmbProto.SelectedIndex = 0;
+
+                var lblExe = new Label { Text = "主程序:", Left = 286, Top = 224, Width = 50 };
+                var txtExe = new TextBox { Left = 338, Top = 221, Width = 194 };
+                var btnBrowse = new Button { Text = "浏览...", Left = 538, Top = 220, Width = 72, Height = 25 };
+                btnBrowse.Click += (s, e) =>
+                {
+                    using (var ofd = new OpenFileDialog { Filter = "可执行程序 (*.exe)|*.exe|所有文件 (*.*)|*.*" })
+                    {
+                        if (ofd.ShowDialog(dlg) == DialogResult.OK) txtExe.Text = ofd.FileName;
+                    }
+                };
+
+                var lblArgs = new Label { Text = "参数模板(选填，可用 {ip} {port} {user} {target}):", Left = 14, Top = 260, Width = 310 };
+                var txtArgs = new TextBox { Left = 326, Top = 257, Width = 284 };
+
+                var lblNote = new Label
+                {
+                    Text = "说明：添加的端口会在「检测选中端口」时自动一并探测；主程序留空则调用系统默认协议/程序。",
+                    Left = 14, Top = 290, Width = 596, ForeColor = Color.FromArgb(90, 100, 115)
+                };
+
+                lv.SelectedIndexChanged += (s, e) =>
+                {
+                    if (lv.SelectedItems.Count == 0) return;
+                    var item = lv.SelectedItems[0];
+                    txtP.Text = item.SubItems[0].Text;
+                    cmbProto.SelectedItem = item.SubItems[1].Text;
+                    txtExe.Text = item.SubItems[2].Text == "(系统默认)" ? "" : item.SubItems[2].Text;
+                    txtArgs.Text = item.SubItems[3].Text;
+                };
+
+                var btnAdd = new Button { Text = "添加/更新规则", Left = 14, Top = 322, Width = 120, Height = 32 };
+                btnAdd.Click += (s, e) =>
+                {
+                    int p;
+                    if (!int.TryParse(txtP.Text.Trim(), out p) || p < 1 || p > 65535)
+                    {
+                        MessageBox.Show("请输入有效的端口号 (1-65535)。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    lock (portRules)
+                    {
+                        portRules.RemoveAll(r => r.Port == p);
+                        portRules.Add(new PortRule
+                        {
+                            Port = p,
+                            Protocol = cmbProto.SelectedItem.ToString(),
+                            ExePath = txtExe.Text.Trim(),
+                            Args = txtArgs.Text.Trim()
+                        });
+                    }
+                    SavePortRules();
+                    reload();
+                };
+
+                var btnDel = new Button { Text = "删除选中规则", Left = 146, Top = 322, Width = 110, Height = 32 };
+                btnDel.Click += (s, e) =>
+                {
+                    if (lv.SelectedItems.Count == 0) return;
+                    int p;
+                    if (int.TryParse(lv.SelectedItems[0].SubItems[0].Text, out p))
+                    {
+                        lock (portRules) { portRules.RemoveAll(r => r.Port == p); }
+                        SavePortRules();
+                        reload();
+                    }
+                };
+
+                var btnClose = new Button { Text = "关闭", Left = 520, Top = 322, Width = 90, Height = 32, DialogResult = DialogResult.OK };
+                dlg.Controls.AddRange(new Control[] { lv, lblP, txtP, lblProto, cmbProto, lblExe, txtExe, btnBrowse, lblArgs, txtArgs, lblNote, btnAdd, btnDel, btnClose });
+                dlg.ShowDialog(this);
             }
         }
 
@@ -829,7 +1476,7 @@ namespace P2PWGAgentGUI
         {
             txtServerUrl.Text = "https://vpn.example.com";
             txtNetwork.Text = "my-lan";
-            txtNodeId.Text = "win-1";
+            txtNodeId.Text = "win-" + Guid.NewGuid().ToString("N").Substring(0, 6);
             txtTunName.Text = "p2pwg0";
 
             if (!File.Exists(configPath)) return;

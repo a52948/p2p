@@ -13,6 +13,7 @@ const (
 	MsgSTUNUpdate = "stun_update"
 	MsgPunch      = "punch"
 	MsgPeerMode   = "peer_mode"
+	MsgIDConflict = "node_id_conflict"
 	MsgPing       = "ping"
 	MsgPong       = "pong"
 	MsgError      = "error"

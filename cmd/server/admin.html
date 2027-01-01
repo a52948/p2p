@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>P2P WG HTTPS 管理后台</title>
+  <title>DF-5C P2P 管理后台</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -37,6 +37,7 @@
     }
     button { cursor: pointer; background: var(--primary); border-color: var(--primary); font-weight: 500; }
     button:hover { background: var(--primary-hover); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     button.ghost { background: transparent; border-color: var(--border); color: var(--text); }
     button.ghost:hover { background: #334155; }
     button.danger { background: rgba(239,68,68,0.15); border-color: rgba(239,68,68,0.4); color: #fca5a5; padding: 4px 10px; font-size: 13px; }
@@ -86,13 +87,17 @@
 <body>
   <div id="loginView" class="wrap">
     <div class="card login-box">
-      <h2 style="margin:0 0 6px;">P2P WG HTTPS 管理后台</h2>
-      <p class="muted" style="margin:0 0 14px;">请输入服务端配置的认证 Token 登录。</p>
-      <div class="field">
-        <label for="tokenInput">认证 Token</label>
-        <input id="tokenInput" type="password" placeholder="输入 Token（若服务端未设 Token 可留空）">
+      <h2 style="margin:0 0 6px;">DF-5C P2P 管理后台</h2>
+      <p class="muted" style="margin:0 0 14px;">请使用管理员账号和密码登录（连续输错 5 次将锁定 30 分钟）。</p>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="userInput">管理员账号</label>
+        <input id="userInput" type="text" autocomplete="username" placeholder="默认 admin">
       </div>
-      <div style="margin-top:12px;">
+      <div class="field">
+        <label for="passInput">管理员密码</label>
+        <input id="passInput" type="password" autocomplete="current-password" placeholder="输入管理员密码">
+      </div>
+      <div style="margin-top:14px;">
         <button id="loginBtn" style="width:100%;">登录</button>
       </div>
       <div id="loginErr" class="err"></div>
@@ -102,7 +107,7 @@
   <div id="appView" class="wrap hidden">
     <header>
       <div>
-        <h1>P2P WG HTTPS 管理后台</h1>
+        <h1>DF-5C P2P 管理后台</h1>
         <div class="muted" id="subInfo">运行状态加载中...</div>
       </div>
       <div class="toolbar">
@@ -154,7 +159,7 @@
 
     <div id="tabSubnets" class="card hidden">
       <strong style="display:block;margin-bottom:6px;">按 Network 自定义 IPv4 网段</strong>
-      <p class="muted" style="margin:0 0 12px;">修改某个网络的网段后，会自动断开该网络当前在线节点，使其重连后获取新网段 IP。未单独配置的 Network 默认使用 <span class="mono">10.10.0.0/24</span>，配置会自动持久化到服务端状态文件。</p>
+      <p class="muted" style="margin:0 0 12px;">修改某个网络的网段后，会自动断开该网络当前在线节点，使其重连后获取新网段 IP。未单独配置的 Network 默认使用 <span class="mono">10.10.0.0/24</span>，配置会自动持久化到服务端状态存储。</p>
       <div class="grid-form" style="align-items:end;">
         <div class="field"><label>Network ID</label><input id="sNetwork" placeholder="例如 my-lan 或 office"></div>
         <div class="field"><label>IPv4 CIDR 网段</label><input id="sSubnet" placeholder="例如 172.20.0.0/24"></div>
@@ -180,12 +185,12 @@
     </div>
 
     <div id="tabGen" class="card hidden">
-      <strong style="display:block;margin-bottom:10px;">一键生成客户端 agent.json（内嵌 WireGuard，无需 wg0.conf）</strong>
+      <strong style="display:block;margin-bottom:10px;">一键生成客户端 agent.json（仅客户端使用，后台账号密码已与节点 Token 分离）</strong>
       <div class="grid-form">
         <div class="field"><label>中心节点 HTTPS URL</label><input id="gServer" placeholder="https://vpn.example.com"></div>
         <div class="field"><label>Network ID</label><input id="gNetwork" value="my-lan"></div>
         <div class="field"><label>本机 Node ID</label><input id="gNode" value="node-a"></div>
-        <div class="field"><label>Token</label><input id="gToken" placeholder="与服务端一致"></div>
+        <div class="field"><label>节点 Token</label><input id="gToken" placeholder="输入服务端配置的节点 Token"></div>
         <div class="field"><label>混淆 PSK (obfs_psk)</label><input id="gPsk" value="change-me-strong-obfuscation-psk"></div>
         <div class="field"><label>虚拟网卡名称 (tun_name)</label><input id="gTun" value="p2pwg0"></div>
       </div>
@@ -199,19 +204,21 @@
   </div>
 
   <script>
-    const TOKEN_KEY = "p2pwg_admin_token";
+    const SESSION_KEY = "df5c_admin_session";
     let timer = null;
     let lastData = null;
 
     const $ = id => document.getElementById(id);
-    function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
-    function setToken(t) { sessionStorage.setItem(TOKEN_KEY, t); }
+    function getSession() { return sessionStorage.getItem(SESSION_KEY) || ""; }
+    function setSession(t) { sessionStorage.setItem(SESSION_KEY, t); }
+    function clearSession() { sessionStorage.removeItem(SESSION_KEY); }
 
     async function api(path, opts = {}) {
-      const headers = Object.assign({ "Authorization": "Bearer " + getToken() }, opts.headers || {});
+      const headers = Object.assign({ "Authorization": "Bearer " + getSession() }, opts.headers || {});
       const res = await fetch(path, Object.assign({}, opts, { headers }));
       if (res.status === 401) {
-        showLogin("Token 无效或已失效");
+        clearSession();
+        showLogin("登录状态已失效，请重新登录。");
         throw new Error("unauthorized");
       }
       return res;
@@ -228,7 +235,6 @@
       $("loginView").classList.add("hidden");
       $("appView").classList.remove("hidden");
       $("gServer").value = location.origin;
-      $("gToken").value = getToken();
       renderConfigs();
       loadStatus();
       restartTimer();
@@ -379,9 +385,10 @@
         tun_name: $("gTun").value.trim() || "p2pwg0",
         udp_bind_addr: "0.0.0.0:0",
         stun_servers: [
+          "stun.miwifi.com:3478",
+          "stun.chat.bilibili.com:3478",
           "stun.cloudflare.com:3478",
-          "stun.l.google.com:19302",
-          "stun.miwifi.com:3478"
+          "stun.l.google.com:19302"
         ],
         insecure_skip_verify: false
       };
@@ -392,18 +399,51 @@
       navigator.clipboard.writeText($(id).textContent).catch(() => {});
     }
 
-    $("loginBtn").onclick = async () => {
-      setToken($("tokenInput").value.trim());
+    async function doLogin() {
+      const username = $("userInput").value.trim();
+      const password = $("passInput").value;
+      const errEl = $("loginErr");
+      const btn = $("loginBtn");
+      if (!username || !password) {
+        errEl.textContent = "请输入管理员账号和密码。";
+        return;
+      }
+      btn.disabled = true;
+      errEl.textContent = "";
       try {
-        const res = await fetch("/api/v1/status", { headers: { "Authorization": "Bearer " + getToken() } });
-        if (res.status === 401) { $("loginErr").textContent = "Token 错误，请重试。"; return; }
+        const res = await fetch("/api/v1/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          errEl.textContent = data.error || (res.status === 429 ? "失败次数过多，已锁定 30 分钟。" : "账号或密码错误。");
+          return;
+        }
+        setSession(data.session_token);
+        $("passInput").value = "";
         showApp();
       } catch (e) {
-        $("loginErr").textContent = "无法连接服务端：" + e.message;
+        errEl.textContent = "无法连接服务端：" + e.message;
+      } finally {
+        btn.disabled = false;
       }
+    }
+
+    $("loginBtn").onclick = doLogin;
+    $("userInput").addEventListener("keydown", e => { if (e.key === "Enter") $("passInput").focus(); });
+    $("passInput").addEventListener("keydown", e => { if (e.key === "Enter") doLogin(); });
+    $("logoutBtn").onclick = async () => {
+      try {
+        await fetch("/api/v1/logout", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + getSession() }
+        });
+      } catch (_) {}
+      clearSession();
+      showLogin();
     };
-    $("tokenInput").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
-    $("logoutBtn").onclick = () => { sessionStorage.removeItem(TOKEN_KEY); showLogin(); };
     $("refreshBtn").onclick = loadStatus;
     $("autoRefresh").onchange = restartTimer;
     $("filterInput").oninput = renderTable;
@@ -423,8 +463,10 @@
     ["gServer","gNetwork","gNode","gToken","gPsk","gTun"].forEach(id => $(id).addEventListener("input", renderConfigs));
 
     (async () => {
-      const res = await fetch("/api/v1/status", { headers: { "Authorization": "Bearer " + getToken() } }).catch(() => null);
+      if (!getSession()) return;
+      const res = await fetch("/api/v1/status", { headers: { "Authorization": "Bearer " + getSession() } }).catch(() => null);
       if (res && res.ok) showApp();
+      else clearSession();
     })();
   </script>
 </body>

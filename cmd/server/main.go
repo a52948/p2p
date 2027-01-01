@@ -1,12 +1,16 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -22,20 +26,36 @@ import (
 //go:embed admin.html
 var adminHTML []byte
 
-const defaultSubnet = "10.10.0.0/24"
+const (
+	defaultSubnet     = "10.10.0.0/24"
+	defaultAdminUser  = "admin"
+	defaultAdminPass  = "admin123"
+	maxLoginFailures  = 5
+	loginLockDuration = 30 * time.Minute
+	adminSessionTTL   = 24 * time.Hour
+)
 
 type ServerConfig struct {
 	Addr      string `json:"addr"`
 	CertFile  string `json:"cert_file"`
 	KeyFile   string `json:"key_file"`
 	Token     string `json:"token"`
+	AdminUser string `json:"admin_user"`
+	AdminPass string `json:"admin_pass"`
 	StateFile string `json:"state_file"`
 }
 
 type PersistedState struct {
-	Token   string                       `json:"token,omitempty"`
-	Subnets map[string]string            `json:"subnets"`
-	IPAlloc map[string]map[string]string `json:"ip_alloc"`
+	Token     string                       `json:"token,omitempty"`
+	AdminUser string                       `json:"admin_user,omitempty"`
+	AdminPass string                       `json:"admin_pass,omitempty"`
+	Subnets   map[string]string            `json:"subnets"`
+	IPAlloc   map[string]map[string]string `json:"ip_alloc"`
+}
+
+type loginAttempt struct {
+	failures    int
+	lockedUntil time.Time
 }
 
 type signalClient struct {
@@ -76,57 +96,94 @@ type NetworkSummary struct {
 
 type Hub struct {
 	token     string
+	adminUser string
+	adminPass string
 	stateFile string
 	startedAt time.Time
 
-	mu      sync.RWMutex
-	signals map[string]map[string]*signalClient // network -> nodeID -> client
-	relays  map[string]map[string]*relayClient  // network -> nodeID -> client
-	subnets map[string]string                   // network -> CIDR
-	ipAlloc map[string]map[string]string        // network -> nodeID -> virtualIP
+	mu            sync.RWMutex
+	signals       map[string]map[string]*signalClient // network -> nodeID -> client
+	relays        map[string]map[string]*relayClient  // network -> nodeID -> client
+	subnets       map[string]string                   // network -> CIDR
+	ipAlloc       map[string]map[string]string        // network -> nodeID -> virtualIP
+	adminSessions map[string]time.Time                // sessionToken -> expiresAt
+	loginAttempts map[string]*loginAttempt            // clientIP -> attempt state
 }
 
-func NewHub(token, stateFile string) *Hub {
+func NewHub(token, adminUser, adminPass, stateFile string) *Hub {
 	h := &Hub{
-		token:     token,
-		stateFile: stateFile,
-		startedAt: time.Now(),
-		signals:   make(map[string]map[string]*signalClient),
-		relays:    make(map[string]map[string]*relayClient),
-		subnets:   make(map[string]string),
-		ipAlloc:   make(map[string]map[string]string),
+		token:         token,
+		adminUser:     adminUser,
+		adminPass:     adminPass,
+		stateFile:     stateFile,
+		startedAt:     time.Now(),
+		signals:       make(map[string]map[string]*signalClient),
+		relays:        make(map[string]map[string]*relayClient),
+		subnets:       make(map[string]string),
+		ipAlloc:       make(map[string]map[string]string),
+		adminSessions: make(map[string]time.Time),
+		loginAttempts: make(map[string]*loginAttempt),
 	}
 	h.loadState()
 	return h
 }
 
 func (h *Hub) loadState() {
-	if h.stateFile == "" {
-		return
-	}
+	dirty := false
 	var st PersistedState
-	if b, err := os.ReadFile(h.stateFile); err == nil {
-		if err := json.Unmarshal(b, &st); err != nil {
-			log.Printf("[STATE] parse %s failed: %v", h.stateFile, err)
-		} else {
-			if st.Subnets != nil {
-				h.subnets = st.Subnets
+	if h.stateFile != "" {
+		if b, err := os.ReadFile(h.stateFile); err == nil {
+			if err := json.Unmarshal(b, &st); err != nil {
+				log.Printf("[STATE] parse %s failed: %v", h.stateFile, err)
+			} else {
+				if st.Subnets != nil {
+					h.subnets = st.Subnets
+				}
+				if st.IPAlloc != nil {
+					h.ipAlloc = st.IPAlloc
+				}
+				log.Printf("[STATE] loaded %d custom network subnets from %s", len(h.subnets), h.stateFile)
 			}
-			if st.IPAlloc != nil {
-				h.ipAlloc = st.IPAlloc
-			}
-			log.Printf("[STATE] loaded %d custom network subnets from %s", len(h.subnets), h.stateFile)
 		}
 	}
 
 	if h.token != "" {
 		if h.token != st.Token {
-			h.saveStateLocked()
-			log.Printf("[STATE] saved token to %s", h.stateFile)
+			dirty = true
+			log.Printf("[STATE] updated node token in %s", h.stateFile)
 		}
 	} else if st.Token != "" {
 		h.token = st.Token
-		log.Printf("[STATE] loaded saved token from %s", h.stateFile)
+		log.Printf("[STATE] loaded saved node token from %s", h.stateFile)
+	}
+
+	if h.adminUser != "" {
+		if h.adminUser != st.AdminUser {
+			dirty = true
+			log.Printf("[STATE] updated admin_user in %s", h.stateFile)
+		}
+	} else if st.AdminUser != "" {
+		h.adminUser = st.AdminUser
+	} else {
+		h.adminUser = defaultAdminUser
+		dirty = true
+	}
+
+	if h.adminPass != "" {
+		if h.adminPass != st.AdminPass {
+			dirty = true
+			log.Printf("[STATE] updated admin_pass in %s", h.stateFile)
+		}
+	} else if st.AdminPass != "" {
+		h.adminPass = st.AdminPass
+	} else {
+		h.adminPass = defaultAdminPass
+		dirty = true
+		log.Printf("[SECURITY] admin_pass not configured; defaulting to %q (please change it via -admin-pass or %s)", defaultAdminPass, h.stateFile)
+	}
+
+	if dirty {
+		h.saveStateLocked()
 	}
 }
 
@@ -135,9 +192,11 @@ func (h *Hub) saveStateLocked() {
 		return
 	}
 	st := PersistedState{
-		Token:   h.token,
-		Subnets: h.subnets,
-		IPAlloc: h.ipAlloc,
+		Token:     h.token,
+		AdminUser: h.adminUser,
+		AdminPass: h.adminPass,
+		Subnets:   h.subnets,
+		IPAlloc:   h.ipAlloc,
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -226,11 +285,33 @@ func (h *Hub) allocateIPLocked(network, nodeID string) (string, string) {
 	return ipStr, pfx.String()
 }
 
+// authOK checks the shared node token for client data/signaling endpoints only.
 func (h *Hub) authOK(provided string) bool {
 	if h.token == "" {
 		return true
 	}
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(h.token)) == 1
+}
+
+// adminAuthOK validates an admin session token returned by /api/v1/login.
+// The node token is never accepted for admin endpoints.
+func (h *Hub) adminAuthOK(r *http.Request) bool {
+	tok := extractToken(r)
+	if tok == "" {
+		return false
+	}
+	now := time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	exp, ok := h.adminSessions[tok]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(h.adminSessions, tok)
+		return false
+	}
+	return true
 }
 
 func extractToken(r *http.Request) string {
@@ -244,6 +325,139 @@ func extractToken(r *http.Request) string {
 	return ""
 }
 
+func extractClientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return cf
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		if ip := strings.TrimSpace(parts[0]); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (h *Hub) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	clientIP := extractClientIP(r)
+	now := time.Now()
+
+	h.mu.Lock()
+	if att := h.loginAttempts[clientIP]; att != nil {
+		if now.Before(att.lockedUntil) {
+			remMin := int(math.Ceil(att.lockedUntil.Sub(now).Minutes()))
+			if remMin < 1 {
+				remMin = 1
+			}
+			lockedUntilStr := att.lockedUntil.UTC().Format(time.RFC3339)
+			h.mu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":             fmt.Sprintf("登录失败次数过多，该 IP 已被锁定，请在 %d 分钟后重试", remMin),
+				"locked_until":      lockedUntilStr,
+				"remaining_minutes": remMin,
+			})
+			return
+		}
+		if !att.lockedUntil.IsZero() && now.After(att.lockedUntil) {
+			delete(h.loginAttempts, clientIP)
+		}
+	}
+	h.mu.Unlock()
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		return
+	}
+
+	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(h.adminUser)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(h.adminPass)) == 1
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if !userOK || !passOK {
+		att := h.loginAttempts[clientIP]
+		if att == nil {
+			att = &loginAttempt{}
+			h.loginAttempts[clientIP] = att
+		}
+		att.failures++
+		if att.failures >= maxLoginFailures {
+			att.lockedUntil = now.Add(loginLockDuration)
+			log.Printf("[ADMIN] IP %s locked out for 30m after %d failed logins", clientIP, att.failures)
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":             "连续输错 5 次，该 IP 已被锁定 30 分钟后再试",
+				"locked_until":      att.lockedUntil.UTC().Format(time.RFC3339),
+				"remaining_minutes": 30,
+			})
+			return
+		}
+		left := maxLoginFailures - att.failures
+		log.Printf("[ADMIN] failed login from %s (%d/%d)", clientIP, att.failures, maxLoginFailures)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":              fmt.Sprintf("账号或密码错误，还可尝试 %d 次", left),
+			"remaining_attempts": left,
+		})
+		return
+	}
+
+	delete(h.loginAttempts, clientIP)
+	// Clean up expired sessions opportunistically.
+	for tok, exp := range h.adminSessions {
+		if now.After(exp) {
+			delete(h.adminSessions, tok)
+		}
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "生成会话失败"})
+		return
+	}
+	sessionTok := hex.EncodeToString(raw[:])
+	h.adminSessions[sessionTok] = now.Add(adminSessionTTL)
+	log.Printf("[ADMIN] login success user=%s ip=%s", h.adminUser, clientIP)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"session_token": sessionTok,
+		"username":      h.adminUser,
+		"expires_in":    int(adminSessionTTL.Seconds()),
+	})
+}
+
+func (h *Hub) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if tok := extractToken(r); tok != "" {
+		h.mu.Lock()
+		delete(h.adminSessions, tok)
+		h.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (h *Hub) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" {
 		http.Redirect(w, r, "/admin", http.StatusFound)
@@ -254,8 +468,7 @@ func (h *Hub) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"time":   time.Now().UTC().Format(time.RFC3339),
 	})
@@ -293,7 +506,7 @@ func (h *Hub) listNetworksLocked() []NetworkSummary {
 }
 
 func (h *Hub) handleNetworks(w http.ResponseWriter, r *http.Request) {
-	if !h.authOK(extractToken(r)) {
+	if !h.adminAuthOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -303,8 +516,7 @@ func (h *Hub) handleNetworks(w http.ResponseWriter, r *http.Request) {
 		h.mu.RLock()
 		nets := h.listNetworksLocked()
 		h.mu.RUnlock()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"networks": nets})
+		writeJSON(w, http.StatusOK, map[string]any{"networks": nets})
 
 	case http.MethodPost:
 		var req struct {
@@ -354,8 +566,7 @@ func (h *Hub) handleNetworks(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[ADMIN] set subnet %s -> %s (reconnected=%d)", netName, newCIDR, len(toClose))
 
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": netName, "subnet": newCIDR})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "network": netName, "subnet": newCIDR})
 
 	case http.MethodDelete:
 		netName := strings.TrimSpace(r.URL.Query().Get("network"))
@@ -381,8 +592,7 @@ func (h *Hub) handleNetworks(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[ADMIN] deleted custom subnet for %s (reverted to %s)", netName, defaultSubnet)
 
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -390,7 +600,7 @@ func (h *Hub) handleNetworks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !h.authOK(extractToken(r)) {
+	if !h.adminAuthOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -451,8 +661,7 @@ func (h *Hub) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return nodes[i].NodeID < nodes[j].NodeID
 	})
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"uptime_seconds": int64(time.Since(h.startedAt).Seconds()),
 		"total_nodes":    len(nodes),
 		"total_networks": len(networksSet),
@@ -468,7 +677,7 @@ func (h *Hub) handleKick(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.authOK(extractToken(r)) {
+	if !h.adminAuthOK(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -503,8 +712,7 @@ func (h *Hub) handleKick(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[ADMIN] kicked %s/%s", req.Network, req.NodeID)
 	h.broadcastPeers(req.Network)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Hub) handleListPeers(w http.ResponseWriter, r *http.Request) {
@@ -520,8 +728,7 @@ func (h *Hub) handleListPeers(w http.ResponseWriter, r *http.Request) {
 	subnet := h.subnetForLocked(network)
 	h.mu.RUnlock()
 	peers := h.snapshotPeers(network)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"network": network,
 		"subnet":  subnet,
 		"peers":   peers,
@@ -623,7 +830,21 @@ func (h *Hub) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	if h.signals[network] == nil {
 		h.signals[network] = make(map[string]*signalClient)
 	}
-	if old := h.signals[network][sc.nodeID]; old != nil {
+	if old := h.signals[network][reg.NodeID]; old != nil {
+		// Same WGPubKey means the same client instance reconnecting; otherwise reject conflict.
+		if old.wgPubKey != "" && reg.WGPubKey != "" && old.wgPubKey != reg.WGPubKey {
+			var rb [3]byte
+			_, _ = rand.Read(rb[:])
+			suggested := fmt.Sprintf("node-%s", hex.EncodeToString(rb[:]))
+			h.mu.Unlock()
+			log.Printf("[SIGNAL] conflict %s/%s (already online), suggesting %s", network, reg.NodeID, suggested)
+			_ = conn.WriteJSON(proto.SignalMessage{
+				Type:   proto.MsgIDConflict,
+				NodeID: suggested,
+				Error:  fmt.Sprintf("node_id %s is already online", reg.NodeID),
+			})
+			return
+		}
 		_ = old.conn.Close()
 	}
 	h.signals[network][sc.nodeID] = sc
@@ -805,8 +1026,10 @@ func main() {
 	addr := flag.String("addr", ":8080", "listen address (e.g. :8080, 127.0.0.1:8080, or :443)")
 	certFile := flag.String("cert", "", "TLS certificate file (omit when behind Nginx/Caddy)")
 	keyFile := flag.String("key", "", "TLS private key file (omit when behind Nginx/Caddy)")
-	token := flag.String("token", "", "shared authentication token for nodes and admin UI")
-	stateFile := flag.String("state", "networks-state.json", "path to persist per-network custom subnets and sticky IPs")
+	token := flag.String("token", "", "shared authentication token for nodes only")
+	adminUser := flag.String("admin-user", "", "admin UI username (persisted plaintext in state JSON)")
+	adminPass := flag.String("admin-pass", "", "admin UI password (persisted plaintext in state JSON)")
+	stateFile := flag.String("state", "networks-state.json", "path to persist token, admin credentials, subnets and sticky IPs")
 	noPrompt := flag.Bool("no-prompt", false, "skip interactive systemd autostart prompt on Linux")
 	flag.Parse()
 
@@ -815,6 +1038,8 @@ func main() {
 		CertFile:  *certFile,
 		KeyFile:   *keyFile,
 		Token:     *token,
+		AdminUser: *adminUser,
+		AdminPass: *adminPass,
 		StateFile: *stateFile,
 	}
 	if *cfgPath != "" {
@@ -823,7 +1048,7 @@ func main() {
 		}
 	}
 
-	hub := NewHub(cfg.Token, cfg.StateFile)
+	hub := NewHub(cfg.Token, cfg.AdminUser, cfg.AdminPass, cfg.StateFile)
 	if !*noPrompt && maybeInstallSystemdService(cfg, *cfgPath) {
 		return
 	}
@@ -831,6 +1056,8 @@ func main() {
 	mux.HandleFunc("/", hub.handleAdminPage)
 	mux.HandleFunc("/admin", hub.handleAdminPage)
 	mux.HandleFunc("/healthz", hub.handleHealth)
+	mux.HandleFunc("/api/v1/login", hub.handleLogin)
+	mux.HandleFunc("/api/v1/logout", hub.handleLogout)
 	mux.HandleFunc("/api/v1/status", hub.handleStatus)
 	mux.HandleFunc("/api/v1/networks", hub.handleNetworks)
 	mux.HandleFunc("/api/v1/kick", hub.handleKick)
@@ -845,10 +1072,10 @@ func main() {
 	}
 
 	if cfg.CertFile != "" && cfg.KeyFile != "" {
-		log.Printf("p2p-wg-https server listening on https://%s (admin UI at /admin)", cfg.Addr)
+		log.Printf("DF-5C P2P server listening on https://%s (admin UI at /admin, admin_user=%s)", cfg.Addr, hub.adminUser)
 		log.Fatal(srv.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile))
 	} else {
-		log.Printf("p2p-wg-https server listening on http://%s (reverse-proxy mode, admin UI at /admin)", cfg.Addr)
+		log.Printf("DF-5C P2P server listening on http://%s (reverse-proxy mode, admin UI at /admin, admin_user=%s)", cfg.Addr, hub.adminUser)
 		log.Fatal(srv.ListenAndServe())
 	}
 }

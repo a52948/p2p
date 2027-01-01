@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -129,7 +131,13 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if cfg.Network == "" {
 		cfg.Network = "default"
 	}
-	if cfg.NodeID == "" || cfg.ServerURL == "" || cfg.ObfsPSK == "" {
+	if cfg.NodeID == "" {
+		var rb [3]byte
+		_, _ = rand.Read(rb[:])
+		cfg.NodeID = "node-" + hex.EncodeToString(rb[:])
+		log.Printf("[NODEID] %s", cfg.NodeID)
+	}
+	if cfg.ServerURL == "" || cfg.ObfsPSK == "" {
 		return nil, fmt.Errorf("server_url, node_id, and obfs_psk are required")
 	}
 	if cfg.TUNName == "" {
@@ -706,12 +714,7 @@ func (a *Agent) punchLoop() {
 				if sig != nil {
 					_ = sig.WriteJSON(proto.SignalMessage{Type: proto.MsgPunch, TargetID: ps.id})
 				}
-				go func(p *peerState, target *net.UDPAddr) {
-					for i := 0; i < 4; i++ {
-						a.sendPunchProbe(p, target)
-						time.Sleep(150 * time.Millisecond)
-					}
-				}(ps, remoteSTUN)
+				go a.burstPunch(ps)
 			}
 		}
 	}
@@ -762,7 +765,22 @@ func (a *Agent) setPeerMode(peerID, mode string, notify bool) {
 	} else {
 		log.Printf("[MODE] peer=%s -> P2P (resuming direct punch)", peerID)
 		if a.cfg.Mode != "relay" {
-			go a.burstPunch(ps)
+			go func() {
+				if ep := a.discoverPublicAddr(); ep != "" {
+					a.mu.Lock()
+					a.myEndpoint = ep
+					s := a.sigConn
+					a.mu.Unlock()
+					if s != nil {
+						_ = s.WriteJSON(proto.SignalMessage{
+							Type:     proto.MsgSTUNUpdate,
+							Endpoint: ep,
+							LANAddrs: collectLANAddrs(a.udpConn, a.cfg.TUNName, a.virtualIP),
+						})
+					}
+				}
+				a.burstPunch(ps)
+			}()
 		}
 	}
 }
@@ -852,6 +870,24 @@ func (a *Agent) signalLoop() {
 				continue
 			}
 			switch msg.Type {
+			case proto.MsgIDConflict:
+				newID := strings.TrimSpace(msg.NodeID)
+				if newID == "" {
+					var rb [3]byte
+					_, _ = rand.Read(rb[:])
+					newID = "node-" + hex.EncodeToString(rb[:])
+				}
+				oldID := a.cfg.NodeID
+				a.mu.Lock()
+				a.cfg.NodeID = newID
+				rc := a.relayConn
+				a.mu.Unlock()
+				log.Printf("[SIGNAL] NodeID %s 冲突，自动切换为 %s 并重连", oldID, newID)
+				log.Printf("[NODEID] %s", newID)
+				if rc != nil {
+					_ = rc.Close()
+				}
+				_ = conn.Close()
 			case proto.MsgError:
 				log.Printf("[SIGNAL] server error: %s", msg.Error)
 			case proto.MsgWelcome:

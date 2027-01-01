@@ -215,6 +215,7 @@ func Start(configJSON string, protector SocketProtector, sink LogSink, tunCb Tun
 	go e.punchLoop()
 	go e.relayLoop()
 	go e.signalLoop()
+	go e.peerStatusLoop()
 
 	e.logf("[READY] node=%s network=%s server=%s", cfg.NodeID, cfg.Network, cfg.ServerURL)
 	return nil
@@ -905,6 +906,62 @@ func (e *engine) relayLoop() {
 		if !e.isStopped() {
 			e.logf("[RELAY] disconnected, retrying...")
 			time.Sleep(3 * time.Second)
+		}
+	}
+}
+
+func (e *engine) peerStatusLoop() {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C:
+			type peerStatus struct {
+				ID         string   `json:"id"`
+				VIP        string   `json:"vip"`
+				Mode       string   `json:"mode"`
+				DirectAddr string   `json:"direct_addr,omitempty"`
+				StunAddr   string   `json:"stun_addr,omitempty"`
+				LanAddrs   []string `json:"lan_addrs,omitempty"`
+			}
+			e.mu.RLock()
+			list := make([]peerStatus, 0, len(e.peers))
+			for _, p := range e.peers {
+				p.mu.RLock()
+				mode := p.mode
+				if mode == "" {
+					mode = "RELAY"
+				}
+				direct := ""
+				if p.directAddr != nil && time.Since(p.lastDirectSeen) < 25*time.Second {
+					direct = p.directAddr.String()
+				}
+				stunAddr := ""
+				if p.remoteSTUN != nil {
+					stunAddr = p.remoteSTUN.String()
+				}
+				var lans []string
+				for _, la := range p.lanAddrs {
+					if la != nil {
+						lans = append(lans, la.String())
+					}
+				}
+				p.mu.RUnlock()
+				list = append(list, peerStatus{
+					ID:         p.id,
+					VIP:        p.virtualIP,
+					Mode:       mode,
+					DirectAddr: direct,
+					StunAddr:   stunAddr,
+					LanAddrs:   lans,
+				})
+			}
+			e.mu.RUnlock()
+			if b, err := json.Marshal(list); err == nil {
+				e.logf("[PEERLIST] %s", string(b))
+			}
 		}
 	}
 }

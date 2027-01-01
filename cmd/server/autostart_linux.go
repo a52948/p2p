@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const serverServiceName = "df5c-p2p-server"
+const serverServiceName = "df5c-p2ps"
 const serverServicePath = "/etc/systemd/system/" + serverServiceName + ".service"
 
 func isInteractiveTTY() bool {
