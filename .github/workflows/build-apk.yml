@@ -24,6 +24,7 @@ jobs:
         run: |
           mkdir -p dist
           GOOS=linux GOARCH=amd64 go build -o dist/p2p-server-linux-amd64 ./cmd/server
+          GOOS=linux GOARCH=arm64 go build -o dist/p2p-server-linux-arm64 ./cmd/server
           GOOS=linux GOARCH=amd64 go build -o dist/p2p-agent-linux-amd64 ./cmd/agent
           GOOS=linux GOARCH=arm64 go build -o dist/p2p-agent-linux-arm64 ./cmd/agent
           GOOS=windows GOARCH=amd64 go build -o dist/p2p-agent-windows-amd64.exe ./cmd/agent
@@ -110,6 +111,7 @@ jobs:
         run: |
           mkdir -p release-assets win-bundle
           cp artifacts/p2p-wg-https-binaries/p2p-server-linux-amd64 release-assets/
+          cp artifacts/p2p-wg-https-binaries/p2p-server-linux-arm64 release-assets/
           cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-amd64 release-assets/
           cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-arm64 release-assets/
           cp artifacts/p2p-wg-https-android-apk/app-debug.apk release-assets/p2p-wg-vpn-android.apk
