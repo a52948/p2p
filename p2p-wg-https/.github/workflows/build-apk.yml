@@ -1,0 +1,131 @@
+name: Build Server, Agents & Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-go-binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Fetch wireguard-go dependency
+        run: |
+          go get golang.zx2c4.com/wireguard@latest
+          go mod tidy
+      - name: Build server & embedded-WireGuard agents
+        run: |
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 go build -o dist/p2p-server-linux-amd64 ./cmd/server
+          GOOS=linux GOARCH=arm64 go build -o dist/p2p-server-linux-arm64 ./cmd/server
+          GOOS=linux GOARCH=amd64 go build -o dist/p2p-agent-linux-amd64 ./cmd/agent
+          GOOS=linux GOARCH=arm64 go build -o dist/p2p-agent-linux-arm64 ./cmd/agent
+          GOOS=windows GOARCH=amd64 go build -o dist/p2p-agent-windows-amd64.exe ./cmd/agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2p-wg-https-binaries
+          path: dist/
+
+  build-windows-gui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Windows GUI & bundle wintun.dll
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /utf8output /win32icon:windows-gui\app.ico /out:dist\p2p-agent-gui.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll windows-gui\P2PAgentGUI.cs
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
+          Expand-Archive -Path wintun.zip -DestinationPath wintun_tmp -Force
+          Copy-Item "wintun_tmp\wintun\bin\amd64\wintun.dll" "dist\wintun.dll"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2p-wg-https-windows-gui
+          path: dist/
+
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Install Android NDK & build tools
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Fetch wireguard-go, install gomobile & build AAR
+        run: |
+          go get golang.zx2c4.com/wireguard@latest
+          go get -tool golang.org/x/mobile/cmd/gobind
+          go mod tidy
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          gomobile init
+          mkdir -p android/app/libs
+          gomobile bind -v -target=android/arm64,android/arm -androidapi 23 -o android/app/libs/p2pwg.aar ./mobile
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          gradle --no-daemon assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2p-wg-https-android-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  release:
+    needs: [ build-go-binaries, build-windows-gui, build-android-apk ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets win-bundle
+          cp artifacts/p2p-wg-https-binaries/p2p-server-linux-amd64 release-assets/
+          cp artifacts/p2p-wg-https-binaries/p2p-server-linux-arm64 release-assets/
+          cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-amd64 release-assets/
+          cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-arm64 release-assets/
+          cp artifacts/p2p-wg-https-android-apk/app-debug.apk release-assets/p2p-wg-vpn-android.apk
+
+          cp artifacts/p2p-wg-https-binaries/p2p-agent-windows-amd64.exe win-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/p2p-agent-gui.exe win-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/wintun.dll win-bundle/
+          (cd win-bundle && zip -r ../release-assets/p2p-wg-vpn-windows-amd64.zip .)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: v1.0.${{ github.run_number }}
+          generate_release_notes: true
+          make_latest: true
+          files: release-assets/*
