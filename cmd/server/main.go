@@ -807,6 +807,7 @@ func main() {
 	keyFile := flag.String("key", "", "TLS private key file (omit when behind Nginx/Caddy)")
 	token := flag.String("token", "", "shared authentication token for nodes and admin UI")
 	stateFile := flag.String("state", "networks-state.json", "path to persist per-network custom subnets and sticky IPs")
+	noPrompt := flag.Bool("no-prompt", false, "skip interactive systemd autostart prompt on Linux")
 	flag.Parse()
 
 	cfg := ServerConfig{
@@ -823,6 +824,9 @@ func main() {
 	}
 
 	hub := NewHub(cfg.Token, cfg.StateFile)
+	if !*noPrompt && maybeInstallSystemdService(cfg, *cfgPath) {
+		return
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", hub.handleAdminPage)
 	mux.HandleFunc("/admin", hub.handleAdminPage)

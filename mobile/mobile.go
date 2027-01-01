@@ -64,6 +64,9 @@ type peerState struct {
 }
 
 func (p *peerState) recordDirect(addr *net.UDPAddr, logf func(string, ...any)) {
+	if addr == nil || (p.virtualIP != "" && addr.IP.String() == p.virtualIP) {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.directAddr = addr

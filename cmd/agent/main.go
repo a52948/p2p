@@ -69,6 +69,9 @@ func (p *peerState) isRelayForced() bool {
 }
 
 func (p *peerState) recordDirect(addr *net.UDPAddr) {
+	if addr == nil || (p.virtualIP != "" && addr.IP.String() == p.virtualIP) {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.localForceRelay || p.remoteForceRelay {
@@ -313,6 +316,9 @@ func (a *Agent) syncPeers(infos []proto.PeerInfo) {
 			var lAddrs []*net.UDPAddr
 			for _, ls := range info.LANAddrs {
 				if la, err := net.ResolveUDPAddr("udp", ls); err == nil {
+					if info.VirtualIP != "" && la.IP.String() == info.VirtualIP {
+						continue
+					}
 					lAddrs = append(lAddrs, la)
 				}
 			}
@@ -520,7 +526,7 @@ func (a *Agent) handleSTUNResponse(pkt []byte) {
 	}
 }
 
-func collectLANAddrs(udpConn *net.UDPConn) []string {
+func collectLANAddrs(udpConn *net.UDPConn, excludeIface, excludeIP string) []string {
 	laddr, ok := udpConn.LocalAddr().(*net.UDPAddr)
 	if !ok || laddr.Port == 0 {
 		return nil
@@ -532,6 +538,9 @@ func collectLANAddrs(udpConn *net.UDPConn) []string {
 	var out []string
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if excludeIface != "" && strings.EqualFold(iface.Name, excludeIface) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -548,6 +557,9 @@ func collectLANAddrs(udpConn *net.UDPConn) []string {
 			}
 			ip4 := ip.To4()
 			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			if excludeIP != "" && ip4.String() == excludeIP {
 				continue
 			}
 			out = append(out, net.JoinHostPort(ip4.String(), fmt.Sprintf("%d", laddr.Port)))
@@ -644,7 +656,7 @@ func (a *Agent) stunLoop() {
 					_ = sig.WriteJSON(proto.SignalMessage{
 						Type:     proto.MsgSTUNUpdate,
 						Endpoint: ep,
-						LANAddrs: collectLANAddrs(a.udpConn),
+						LANAddrs: collectLANAddrs(a.udpConn, a.cfg.TUNName, a.virtualIP),
 					})
 				}
 			}
@@ -789,7 +801,7 @@ func (a *Agent) signalLoop() {
 				a.myEndpoint = ep
 				a.mu.Unlock()
 			}
-			lanAddrs = collectLANAddrs(a.udpConn)
+			lanAddrs = collectLANAddrs(a.udpConn, a.cfg.TUNName, a.virtualIP)
 		}
 
 		if err := conn.WriteJSON(proto.SignalMessage{
@@ -970,6 +982,7 @@ func main() {
 	cfgPath := flag.String("config", "agent.json", "path to agent JSON config file")
 	modeFlag := flag.String("mode", "", "connection mode: p2p (default) or relay")
 	debugFlag := flag.Bool("debug", false, "enable verbose WireGuard handshake and P2P debug logs")
+	noPrompt := flag.Bool("no-prompt", false, "skip interactive systemd autostart prompt on Linux")
 	flag.Parse()
 
 	b, err := os.ReadFile(*cfgPath)
@@ -985,6 +998,10 @@ func main() {
 	}
 	if *debugFlag {
 		cfg.Debug = true
+	}
+
+	if !*noPrompt && maybeInstallAgentService(*cfgPath, *modeFlag, *debugFlag) {
+		return
 	}
 
 	agent, err := NewAgent(cfg)

@@ -1,4 +1,5 @@
 using System;
+using Microsoft.Win32;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -15,11 +16,19 @@ namespace P2PWGAgentGUI
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            bool autoStart = false;
+            if (args != null)
+            {
+                foreach (var a in args)
+                {
+                    if (string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase)) autoStart = true;
+                }
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            Application.Run(new MainForm(autoStart));
         }
     }
 
@@ -33,6 +42,9 @@ namespace P2PWGAgentGUI
         private TextBox txtTunName;
         private CheckBox chkInsecure;
         private CheckBox chkDebug;
+        private CheckBox chkAutoStart;
+        private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunRegName = "DF-5C P2P";
         private ComboBox cmbMode;
         private Button btnToggle;
         private Button btnSave;
@@ -56,7 +68,7 @@ namespace P2PWGAgentGUI
         private readonly string configPath;
         private readonly string agentExePath;
 
-        public MainForm()
+        public MainForm(bool launchedAtStartup)
         {
             appDir = AppDomain.CurrentDomain.BaseDirectory;
             configPath = Path.Combine(appDir, "agent.json");
@@ -70,6 +82,15 @@ namespace P2PWGAgentGUI
             if (!IsAdministrator())
             {
                 AppendLog("[WARN] 当前未以管理员权限运行，创建 Wintun 虚拟网卡可能会失败。请右键「以管理员身份运行」。");
+            }
+            chkAutoStart.Checked = IsAutoStartEnabled();
+            if (launchedAtStartup)
+            {
+                Load += (s, e) =>
+                {
+                    Hide();
+                    StartAgent();
+                };
             }
         }
 
@@ -155,8 +176,16 @@ namespace P2PWGAgentGUI
                     AppendLog("[GUI] 调试日志开关已更改，断开并重连 VPN 后生效。");
                 }
             };
+            chkAutoStart = new CheckBox
+            {
+                Text = "开机自启",
+                Location = new Point(530, y),
+                Size = new Size(100, 24)
+            };
+            chkAutoStart.Click += (s, e) => SetAutoStart(chkAutoStart.Checked);
             Controls.Add(chkInsecure);
             Controls.Add(chkDebug);
+            Controls.Add(chkAutoStart);
             y += 32;
 
             btnToggle = new Button
@@ -695,6 +724,44 @@ namespace P2PWGAgentGUI
             catch (Exception ex)
             {
                 AppendLog("[WARN] 发送模式切换指令失败: " + ex.Message);
+            }
+        }
+
+        private static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunRegPath, false))
+                {
+                    return key != null && key.GetValue(RunRegName) != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        private void SetAutoStart(bool enable)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunRegPath, true))
+                {
+                    if (key == null) return;
+                    if (enable)
+                    {
+                        string exe = Application.ExecutablePath;
+                        key.SetValue(RunRegName, "\"" + exe + "\" --autostart");
+                        AppendLog("[GUI] 已加入 Windows 开机自启");
+                    }
+                    else
+                    {
+                        key.DeleteValue(RunRegName, false);
+                        AppendLog("[GUI] 已取消 Windows 开机自启");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[WARN] 设置开机自启失败: " + ex.Message);
             }
         }
 
