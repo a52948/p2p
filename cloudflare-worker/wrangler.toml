@@ -1,6 +1,7 @@
 name = "p2p"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+keep_vars = true
 
 [durable_objects]
 bindings = [
@@ -10,7 +11,3 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["HubDO"]
-
-[vars]
-# 可在此指定默认管理员账号；密码和节点 Token 建议在 Cloudflare 控制台「Variables and Secrets」设置
-ADMIN_USER = "admin"
