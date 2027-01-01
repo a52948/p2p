@@ -183,7 +183,7 @@
                 android:layout_width="0dp"
                 android:layout_height="38dp"
                 android:layout_weight="1"
-                android:hint="附加端口(可选) 如 2222, 3306-3308"
+                android:hint="输入要检测的端口 如 22, 3389"
                 android:textSize="12sp"
                 android:singleLine="true" />
 

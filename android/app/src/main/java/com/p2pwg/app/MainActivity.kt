@@ -62,7 +62,7 @@ class MainActivity : AppCompatActivity() {
     private var logsExpanded = false
     private var lastPeersJson = "[]"
     private val openPortsCache = mutableMapOf<String, String>()
-    private val commonPorts = intArrayOf(22, 80, 443, 445, 3389, 5900, 8080, 8443)
+    private val commonPorts = intArrayOf()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -447,9 +447,9 @@ class MainActivity : AppCompatActivity() {
         val extraExpr = etExtraPorts.text.toString().trim()
         val extraPorts = parsePortExpression(extraExpr)
         val scanLabel = if (extraPorts.isNotEmpty()) {
-            "检测端口（默认 + $extraExpr）"
+            "检测端口（$extraExpr）"
         } else {
-            "检测端口（默认常用端口）"
+            "检测端口（请先输入端口）"
         }
         val items = arrayOf("复制虚拟 IP ($vip)", scanLabel)
         AlertDialog.Builder(this)
@@ -462,14 +462,12 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "已复制 $id 的虚拟 IP: $vip", Toast.LENGTH_SHORT).show()
                     }
                     1 -> {
-                        val scanSet = commonPorts.toMutableList()
-                        if (extraPorts.isNotEmpty()) {
-                            rememberPortInput(extraExpr)
-                            for (p in extraPorts) {
-                                if (!scanSet.contains(p)) scanSet.add(p)
-                            }
+                        if (extraPorts.isEmpty()) {
+                            Toast.makeText(this, "请先在上方输入要检测的端口（如 22, 3389）", Toast.LENGTH_SHORT).show()
+                            return@setItems
                         }
-                        scanSet.sort()
+                        rememberPortInput(extraExpr)
+                        val scanSet = extraPorts.sorted()
                         scanPeerPorts(id, vip, scanSet)
                     }
                 }

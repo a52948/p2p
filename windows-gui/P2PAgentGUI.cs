@@ -82,7 +82,7 @@ namespace P2PWGAgentGUI
         private TextBox txtLogs;
         private string lastSshUser = "root";
         private readonly Dictionary<string, string> openPortsCache = new Dictionary<string, string>();
-        private static readonly int[] CommonPorts = new[] { 22, 80, 443, 445, 3389, 5900, 8080, 8443 };
+        private static readonly int[] CommonPorts = new int[0];
 
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
@@ -387,7 +387,7 @@ namespace P2PWGAgentGUI
             };
             var lblExtra = new Label
             {
-                Text = "附加端口（可选，与默认端口一起检测）:",
+                Text = "检测端口（规则端口 + 当前输入）:",
                 Location = new Point(10, 7),
                 Size = new Size(242, 18),
                 ForeColor = Color.FromArgb(71, 85, 105)
@@ -838,6 +838,11 @@ namespace P2PWGAgentGUI
                 }
             }
             scanSet.Sort();
+            if (scanSet.Count == 0)
+            {
+                MessageBox.Show("当前没有配置端口规则，也未输入要检测的端口。\n请在「检测端口」输入框填写端口（如 22, 3389）或先在「端口规则」中添加。", "未指定端口", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
 
             openPortsCache[vip] = "检测中...";
             lvPeers.SelectedItems[0].SubItems[5].Text = "检测中...";
@@ -896,7 +901,7 @@ namespace P2PWGAgentGUI
             string vip = item.SubItems[1].Text;
             string portsText = item.SubItems[5].Text;
 
-            var scanItem = new ToolStripMenuItem("检测 " + id + " 端口（默认+当前附加）");
+            var scanItem = new ToolStripMenuItem("检测 " + id + " 端口（规则+当前输入）");
             scanItem.Click += (s, e) => ScanSelectedPeerPorts();
             peerMenu.Items.Add(scanItem);
 
@@ -922,13 +927,31 @@ namespace P2PWGAgentGUI
                 if (int.TryParse(part.Trim(), out p)) openList.Add(p);
             }
 
-            if (openList.Count > 0)
+            var launchList = new List<int>();
+            lock (portRules)
+            {
+                foreach (var r in portRules)
+                {
+                    if (r.Port >= 1 && r.Port <= 65535 && !launchList.Contains(r.Port))
+                    {
+                        launchList.Add(r.Port);
+                    }
+                }
+            }
+            foreach (int p in openList)
+            {
+                if (!launchList.Contains(p)) launchList.Add(p);
+            }
+            launchList.Sort();
+
+            if (launchList.Count > 0)
             {
                 peerMenu.Items.Add(new ToolStripSeparator());
-                foreach (int port in openList)
+                foreach (int port in launchList)
                 {
                     int pCopy = port;
-                    var mi = new ToolStripMenuItem("连接 " + pCopy + " (" + GetPortLabel(pCopy) + ")");
+                    string tag = openList.Contains(pCopy) ? " [在线]" : "";
+                    var mi = new ToolStripMenuItem("连接 " + pCopy + " (" + GetPortLabel(pCopy) + ")" + tag);
                     mi.Click += (s, e) => LaunchForPort(vip, pCopy);
                     peerMenu.Items.Add(mi);
                 }
@@ -1079,18 +1102,9 @@ namespace P2PWGAgentGUI
                         string sshUser = PromptSshUser();
                         if (sshUser == null) return;
                         string sshTarget = string.IsNullOrEmpty(sshUser) ? vip : (sshUser + "@" + vip);
-                        string sshUri = "ssh://" + sshTarget + (port == 22 ? "" : (":" + port));
-                        try
-                        {
-                            Process.Start(new ProcessStartInfo(sshUri) { UseShellExecute = true });
-                            AppendLog("[GUI] 已拉起默认 SSH 程序: " + sshUri);
-                        }
-                        catch
-                        {
-                            string cmdArgs = port == 22 ? ("/k ssh " + sshTarget) : ("/k ssh -p " + port + " " + sshTarget);
-                            Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs) { UseShellExecute = true });
-                            AppendLog("[GUI] 未找到默认 SSH 程序，已拉起 cmd 执行: ssh " + (port == 22 ? "" : ("-p " + port + " ")) + sshTarget);
-                        }
+                        string cmdArgs = port == 22 ? ("/k ssh " + sshTarget) : ("/k ssh -p " + port + " " + sshTarget);
+                        Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs) { UseShellExecute = true });
+                        AppendLog("[GUI] 已拉起 cmd 执行: ssh " + (port == 22 ? "" : ("-p " + port + " ")) + sshTarget);
                         break;
                     case "SMB":
                         Process.Start(new ProcessStartInfo(@"\\" + vip + @"\") { UseShellExecute = true });

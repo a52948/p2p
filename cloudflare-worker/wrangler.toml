@@ -1,4 +1,4 @@
-name = "df5c-p2p"
+name = "p2p"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 
@@ -9,10 +9,8 @@ bindings = [
 
 [[migrations]]
 tag = "v1"
-new_classes = ["HubDO"]
+new_sqlite_classes = ["HubDO"]
 
 [vars]
-# 可在此指定默认管理员账号；密码和节点 Token 建议通过 Secret 或控制台「环境变量」设置
+# 可在此指定默认管理员账号；密码和节点 Token 建议在 Cloudflare 控制台「Variables and Secrets」设置
 ADMIN_USER = "admin"
-# ADMIN_PASS = "change-me-strong-password"
-# NODE_TOKEN = "change-me-node-token"
