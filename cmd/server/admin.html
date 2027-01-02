@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DF-5C P2P 管理后台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 40px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 20px;
+    }
+    header h1 { margin: 0; font-size: 20px; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    button, input {
+      font: inherit; color: var(--text);
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 12px;
+    }
+    button { cursor: pointer; background: var(--primary); border-color: var(--primary); font-weight: 500; }
+    button:hover { background: var(--primary-hover); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    button.ghost { background: transparent; border-color: var(--border); color: var(--text); }
+    button.ghost:hover { background: #334155; }
+    button.danger { background: rgba(239,68,68,0.15); border-color: rgba(239,68,68,0.4); color: #fca5a5; padding: 4px 10px; font-size: 13px; }
+    button.danger:hover { background: rgba(239,68,68,0.3); }
+    button.small { padding: 4px 10px; font-size: 13px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+    }
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px; margin-bottom: 16px;
+    }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+    .kpi .label { color: var(--muted); font-size: 13px; }
+    .kpi .val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+    .tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.ok { background: rgba(34,197,94,0.16); color: #86efac; }
+    .badge.off { background: rgba(148,163,184,0.15); color: #cbd5e1; }
+    .badge.warn { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+    .grid-form {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px; margin-bottom: 12px;
+    }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input { width: 100%; }
+    pre {
+      background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow-x: auto; margin: 6px 0 12px; font-size: 12.5px;
+    }
+    .login-box { max-width: 380px; margin: 90px auto; }
+    .err { color: #fca5a5; font-size: 13px; margin-top: 8px; min-height: 20px; }
+    .ok-msg { color: #86efac; font-size: 13px; margin-top: 8px; min-height: 20px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .table-wrap { overflow-x: auto; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="loginView" class="wrap">
+    <div class="card login-box">
+      <h2 style="margin:0 0 6px;">DF-5C P2P 管理后台</h2>
+      <p class="muted" style="margin:0 0 14px;">请使用管理员账号和密码登录（连续输错 5 次将锁定 30 分钟）。</p>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="userInput">管理员账号</label>
+        <input id="userInput" type="text" autocomplete="username" placeholder="默认 admin">
+      </div>
+      <div class="field">
+        <label for="passInput">管理员密码</label>
+        <input id="passInput" type="password" autocomplete="current-password" placeholder="输入管理员密码">
+      </div>
+      <div style="margin-top:14px;">
+        <button id="loginBtn" style="width:100%;">登录</button>
+      </div>
+      <div id="loginErr" class="err"></div>
+    </div>
+  </div>
+
+  <div id="appView" class="wrap hidden">
+    <header>
+      <div>
+        <h1>DF-5C P2P 管理后台</h1>
+        <div class="muted" id="subInfo">运行状态加载中...</div>
+      </div>
+      <div class="toolbar">
+        <label class="muted" style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="autoRefresh" checked> 自动刷新(5s)
+        </label>
+        <button class="ghost" id="refreshBtn">刷新</button>
+        <button class="ghost" id="logoutBtn">退出</button>
+      </div>
+    </header>
+
+    <div class="kpis">
+      <div class="kpi"><div class="label">在线节点</div><div class="val" id="kpiNodes">0</div></div>
+      <div class="kpi"><div class="label">活跃网络 (Network)</div><div class="val" id="kpiNetworks">0</div></div>
+      <div class="kpi"><div class="label">WSS Relay 连接</div><div class="val" id="kpiRelays">0</div></div>
+      <div class="kpi"><div class="label">服务端运行时间</div><div class="val" id="kpiUptime" style="font-size:20px;margin-top:9px;">-</div></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="nodes">在线节点</button>
+      <button class="tab" data-tab="subnets">网段管理</button>
+      <button class="tab" data-tab="gen">配置生成器</button>
+    </div>
+
+    <div id="tabNodes" class="card">
+      <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;">
+        <strong>节点列表</strong>
+        <input id="filterInput" placeholder="按 Network / Node ID / IP 搜索..." style="min-width:220px;">
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Network</th>
+              <th>Node ID</th>
+              <th>虚拟 IP</th>
+              <th>STUN 公网地址</th>
+              <th>信令状态</th>
+              <th>Relay 状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="nodesBody">
+            <tr><td colspan="7" class="muted">暂无在线节点</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="tabSubnets" class="card hidden">
+      <strong style="display:block;margin-bottom:6px;">按 Network 自定义 IPv4 网段</strong>
+      <p class="muted" style="margin:0 0 12px;">修改某个网络的网段后，会自动断开该网络当前在线节点，使其重连后获取新网段 IP。未单独配置的 Network 默认使用 <span class="mono">10.10.0.0/24</span>，配置会自动持久化到服务端状态存储。</p>
+      <div class="grid-form" style="align-items:end;">
+        <div class="field"><label>Network ID</label><input id="sNetwork" placeholder="例如 my-lan 或 office"></div>
+        <div class="field"><label>IPv4 CIDR 网段</label><input id="sSubnet" placeholder="例如 172.20.0.0/24"></div>
+        <div><button id="saveSubnetBtn" style="width:100%;">保存网段</button></div>
+      </div>
+      <div id="subnetMsg" class="ok-msg"></div>
+      <div class="table-wrap" style="margin-top:8px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Network</th>
+              <th>分配网段 (CIDR)</th>
+              <th>类型</th>
+              <th>在线节点</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="subnetsBody">
+            <tr><td colspan="5" class="muted">暂无网络记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="tabGen" class="card hidden">
+      <strong style="display:block;margin-bottom:10px;">一键生成客户端 agent.json（仅客户端使用，后台账号密码已与节点 Token 分离）</strong>
+      <div class="grid-form">
+        <div class="field"><label>中心节点 HTTPS URL</label><input id="gServer" placeholder="https://vpn.example.com"></div>
+        <div class="field"><label>Network ID</label><input id="gNetwork" value="my-lan"></div>
+        <div class="field"><label>本机 Node ID</label><input id="gNode" value="node-a"></div>
+        <div class="field"><label>节点 Token</label><input id="gToken" placeholder="输入服务端配置的节点 Token"></div>
+        <div class="field"><label>混淆 PSK (obfs_psk)</label><input id="gPsk" value="change-me-strong-obfuscation-psk"></div>
+        <div class="field"><label>虚拟网卡名称 (tun_name)</label><input id="gTun" value="p2pwg0"></div>
+      </div>
+
+      <div class="row-between">
+        <strong>agent.json</strong>
+        <button class="ghost" onclick="copyText('outAgent')">复制 agent.json</button>
+      </div>
+      <pre id="outAgent" class="mono"></pre>
+    </div>
+  </div>
+
+  <script>
+    const SESSION_KEY = "df5c_admin_session";
+    let timer = null;
+    let lastData = null;
+
+    const $ = id => document.getElementById(id);
+    function getSession() { return sessionStorage.getItem(SESSION_KEY) || ""; }
+    function setSession(t) { sessionStorage.setItem(SESSION_KEY, t); }
+    function clearSession() { sessionStorage.removeItem(SESSION_KEY); }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "Authorization": "Bearer " + getSession() }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        clearSession();
+        showLogin("登录状态已失效，请重新登录。");
+        throw new Error("unauthorized");
+      }
+      return res;
+    }
+
+    function showLogin(msg = "") {
+      if (timer) { clearInterval(timer); timer = null; }
+      $("loginView").classList.remove("hidden");
+      $("appView").classList.add("hidden");
+      $("loginErr").textContent = msg;
+    }
+
+    function showApp() {
+      $("loginView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+      $("gServer").value = location.origin;
+      renderConfigs();
+      loadStatus();
+      restartTimer();
+    }
+
+    function restartTimer() {
+      if (timer) clearInterval(timer);
+      if ($("autoRefresh").checked) timer = setInterval(loadStatus, 5000);
+    }
+
+    function formatUptime(sec) {
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      if (d > 0) return `${d}天 ${h}小时`;
+      if (h > 0) return `${h}小时 ${m}分`;
+      return `${m}分 ${sec % 60}秒`;
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    async function loadStatus() {
+      try {
+        const res = await api("/api/v1/status");
+        const data = await res.json();
+        lastData = data;
+        $("kpiNodes").textContent = data.total_nodes;
+        $("kpiNetworks").textContent = data.total_networks;
+        $("kpiRelays").textContent = data.total_relays;
+        $("kpiUptime").textContent = formatUptime(data.uptime_seconds || 0);
+        $("subInfo").textContent = `上次刷新：${new Date().toLocaleTimeString()} · 中心节点 ${location.host}`;
+        renderTable();
+        renderSubnets();
+      } catch (_) {}
+    }
+
+    function renderTable() {
+      const tbody = $("nodesBody");
+      const q = ($("filterInput").value || "").trim().toLowerCase();
+      const nodes = (lastData && lastData.nodes || []).filter(n =>
+        !q || n.network.toLowerCase().includes(q) || n.node_id.toLowerCase().includes(q) ||
+        (n.virtual_ip || "").includes(q) || (n.endpoint || "").includes(q)
+      );
+      if (!nodes.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">暂无匹配节点</td></tr>';
+        return;
+      }
+      tbody.innerHTML = nodes.map(n => `
+        <tr>
+          <td><span class="mono">${esc(n.network)}</span></td>
+          <td><strong class="mono">${esc(n.node_id)}</strong></td>
+          <td class="mono">${esc(n.virtual_ip || "-")}</td>
+          <td class="mono">${esc(n.endpoint || "探测中...")}</td>
+          <td>${n.signal_online ? '<span class="badge ok">在线</span>' : '<span class="badge off">离线</span>'}</td>
+          <td>${n.relay_online ? '<span class="badge ok">已连</span>' : '<span class="badge warn">未连</span>'}</td>
+          <td><button class="danger" onclick="kickNode('${esc(n.network)}','${esc(n.node_id)}')">踢出</button></td>
+        </tr>
+      `).join("");
+    }
+
+    function renderSubnets() {
+      const tbody = $("subnetsBody");
+      const nets = (lastData && lastData.networks) || [];
+      if (!nets.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无网络记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = nets.map(n => `
+        <tr>
+          <td><strong class="mono">${esc(n.network)}</strong></td>
+          <td class="mono">${esc(n.subnet)}</td>
+          <td>${n.custom ? '<span class="badge ok">自定义</span>' : '<span class="badge off">默认</span>'}</td>
+          <td>${n.online_nodes}</td>
+          <td style="display:flex;gap:6px;">
+            <button class="ghost small" onclick="fillSubnet('${esc(n.network)}','${esc(n.subnet)}')">编辑</button>
+            ${n.custom ? `<button class="danger" onclick="delSubnet('${esc(n.network)}')">恢复默认</button>` : ''}
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    function fillSubnet(network, subnet) {
+      $("sNetwork").value = network;
+      $("sSubnet").value = subnet;
+      $("sSubnet").focus();
+    }
+
+    async function saveSubnet() {
+      const network = $("sNetwork").value.trim();
+      const subnet = $("sSubnet").value.trim();
+      const msg = $("subnetMsg");
+      if (!network || !subnet) {
+        msg.className = "err";
+        msg.textContent = "请填写 Network ID 和 CIDR 网段（如 172.20.0.0/24）。";
+        return;
+      }
+      try {
+        const res = await api("/api/v1/networks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ network, subnet })
+        });
+        if (!res.ok) {
+          msg.className = "err";
+          msg.textContent = await res.text();
+          return;
+        }
+        msg.className = "ok-msg";
+        msg.textContent = `已保存：${network} -> ${subnet}`;
+        loadStatus();
+      } catch (e) {
+        msg.className = "err";
+        msg.textContent = "保存失败：" + e.message;
+      }
+    }
+
+    async function delSubnet(network) {
+      if (!confirm(`确定删除 ${network} 的自定义网段并恢复默认 10.10.0.0/24 吗？`)) return;
+      try {
+        await api("/api/v1/networks?network=" + encodeURIComponent(network), { method: "DELETE" });
+        loadStatus();
+      } catch (_) {}
+    }
+
+    async function kickNode(network, nodeId) {
+      if (!confirm(`确定要断开 ${network}/${nodeId} 的连接吗？`)) return;
+      try {
+        await api("/api/v1/kick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ network, node_id: nodeId })
+        });
+        loadStatus();
+      } catch (_) {}
+    }
+
+    function renderConfigs() {
+      const cfg = {
+        server_url: $("gServer").value.trim() || location.origin,
+        network: $("gNetwork").value.trim() || "my-lan",
+        node_id: $("gNode").value.trim() || "node-a",
+        token: $("gToken").value.trim(),
+        obfs_psk: $("gPsk").value.trim() || "change-me-strong-obfuscation-psk",
+        tun_name: $("gTun").value.trim() || "p2pwg0",
+        udp_bind_addr: "0.0.0.0:0",
+        stun_servers: [
+          "stun.miwifi.com:3478",
+          "stun.chat.bilibili.com:3478",
+          "stun.cloudflare.com:3478",
+          "stun.l.google.com:19302"
+        ],
+        insecure_skip_verify: false
+      };
+      $("outAgent").textContent = JSON.stringify(cfg, null, 2);
+    }
+
+    function copyText(id) {
+      navigator.clipboard.writeText($(id).textContent).catch(() => {});
+    }
+
+    async function doLogin() {
+      const username = $("userInput").value.trim();
+      const password = $("passInput").value;
+      const errEl = $("loginErr");
+      const btn = $("loginBtn");
+      if (!username || !password) {
+        errEl.textContent = "请输入管理员账号和密码。";
+        return;
+      }
+      btn.disabled = true;
+      errEl.textContent = "";
+      try {
+        const res = await fetch("/api/v1/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          errEl.textContent = data.error || (res.status === 429 ? "失败次数过多，已锁定 30 分钟。" : "账号或密码错误。");
+          return;
+        }
+        setSession(data.session_token);
+        $("passInput").value = "";
+        showApp();
+      } catch (e) {
+        errEl.textContent = "无法连接服务端：" + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    $("loginBtn").onclick = doLogin;
+    $("userInput").addEventListener("keydown", e => { if (e.key === "Enter") $("passInput").focus(); });
+    $("passInput").addEventListener("keydown", e => { if (e.key === "Enter") doLogin(); });
+    $("logoutBtn").onclick = async () => {
+      try {
+        await fetch("/api/v1/logout", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + getSession() }
+        });
+      } catch (_) {}
+      clearSession();
+      showLogin();
+    };
+    $("refreshBtn").onclick = loadStatus;
+    $("autoRefresh").onchange = restartTimer;
+    $("filterInput").oninput = renderTable;
+    $("saveSubnetBtn").onclick = saveSubnet;
+
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const t = btn.dataset.tab;
+        $("tabNodes").classList.toggle("hidden", t !== "nodes");
+        $("tabSubnets").classList.toggle("hidden", t !== "subnets");
+        $("tabGen").classList.toggle("hidden", t !== "gen");
+      };
+    });
+
+    ["gServer","gNetwork","gNode","gToken","gPsk","gTun"].forEach(id => $(id).addEventListener("input", renderConfigs));
+
+    (async () => {
+      if (!getSession()) return;
+      const res = await fetch("/api/v1/status", { headers: { "Authorization": "Bearer " + getSession() } }).catch(() => null);
+      if (res && res.ok) showApp();
+      else clearSession();
+    })();
+  </script>
+</body>
+</html>
