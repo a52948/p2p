@@ -457,7 +457,7 @@ namespace DF5CP2PGUI
             lblPeers = new Label
             {
                 Dock = DockStyle.Top,
-                Height = 26,
+                Height = 32,
 #if LITE
                 Text = "在线邻居节点 (0)  —  双击 IP 复制地址，双击其他列检测端口，右键切换直连 / 中继",
 #else
@@ -541,21 +541,22 @@ namespace DF5CP2PGUI
             var pnlExtraPort = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 32,
+                Height = 40,
                 BackColor = Color.FromArgb(248, 250, 252),
-                Padding = new Padding(10, 4, 10, 4)
+                Padding = new Padding(10, 6, 10, 6)
             };
             var lblExtra = new Label
             {
                 Text = "检测端口:",
-                Location = new Point(10, 7),
-                Size = new Size(66, 18),
+                Location = new Point(10, 9),
+                Size = new Size(88, 22),
+                TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = Color.FromArgb(71, 85, 105)
             };
             cmbExtraPorts = new ComboBox
             {
-                Location = new Point(80, 4),
-                Size = new Size(190, 24),
+                Location = new Point(100, 8),
+                Size = new Size(190, 26),
                 DropDownStyle = ComboBoxStyle.DropDown
             };
             cmbExtraPorts.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ScanSelectedPeerPorts(0); } };
@@ -563,8 +564,8 @@ namespace DF5CP2PGUI
             var btnScanInline = new Button
             {
                 Text = "检测",
-                Location = new Point(278, 4),
-                Size = new Size(58, 24),
+                Location = new Point(298, 6),
+                Size = new Size(72, 28),
                 BackColor = Color.FromArgb(37, 99, 235),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat
@@ -575,16 +576,16 @@ namespace DF5CP2PGUI
             btnClearExtra = new Button
             {
                 Text = "清除",
-                Location = new Point(342, 4),
-                Size = new Size(56, 24)
+                Location = new Point(378, 6),
+                Size = new Size(72, 28)
             };
             btnClearExtra.Click += (s, e) => { cmbExtraPorts.Text = ""; cmbExtraPorts.Focus(); };
 
             var btnClearHist = new Button
             {
                 Text = "清空记忆",
-                Location = new Point(404, 4),
-                Size = new Size(72, 24)
+                Location = new Point(458, 6),
+                Size = new Size(104, 28)
             };
             btnClearHist.Click += (s, e) =>
             {
@@ -603,7 +604,7 @@ namespace DF5CP2PGUI
             var pnlLogHeader = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 26,
+                Height = 32,
                 BackColor = Color.FromArgb(30, 41, 59)
             };
 
@@ -636,11 +637,41 @@ namespace DF5CP2PGUI
                 txtLogs.Refresh();
             };
 
+            var btnCopyLogInline = new Button
+            {
+                Text = "复制",
+                Dock = DockStyle.Right,
+                Width = 56,
+                FlatStyle = FlatStyle.Flat,
+                ForeColor = Color.FromArgb(203, 213, 225),
+                BackColor = Color.FromArgb(30, 41, 59),
+                Font = new Font("Microsoft YaHei UI", 8.5F),
+                Cursor = Cursors.Hand
+            };
+            btnCopyLogInline.FlatAppearance.BorderSize = 0;
+            btnCopyLogInline.Click += (s, e) =>
+            {
+                try
+                {
+                    if (string.IsNullOrEmpty(txtLogs.Text))
+                    {
+                        AppendLog("[GUI] 当前没有可复制的日志");
+                        return;
+                    }
+                    Clipboard.SetText(txtLogs.Text);
+                    AppendLog("[GUI] 已一键复制全部运行日志到剪贴板");
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("[WARN] 复制日志失败: " + ex.Message);
+                }
+            };
+
             var btnClearLogInline = new Button
             {
                 Text = "清空",
                 Dock = DockStyle.Right,
-                Width = 48,
+                Width = 56,
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = Color.FromArgb(203, 213, 225),
                 BackColor = Color.FromArgb(30, 41, 59),
@@ -665,11 +696,13 @@ namespace DF5CP2PGUI
 
             var ttLog = new ToolTip();
             ttLog.SetToolTip(btnRefreshLog, "刷新并滚到底部");
+            ttLog.SetToolTip(btnCopyLogInline, "一键复制全部日志");
             ttLog.SetToolTip(btnClearLogInline, "清空日志");
             ttLog.SetToolTip(btnToggleLog, "收起/展开日志窗口");
 
             pnlLogHeader.Controls.Add(lblLogTitle);
             pnlLogHeader.Controls.Add(btnRefreshLog);
+            pnlLogHeader.Controls.Add(btnCopyLogInline);
             pnlLogHeader.Controls.Add(btnClearLogInline);
             pnlLogHeader.Controls.Add(btnToggleLog);
 

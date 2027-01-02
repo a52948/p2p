@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
@@ -118,13 +119,30 @@ func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
 	mux.HandleFunc("/api/login", srv.handleLogin)
 	mux.HandleFunc("/ws/rdp", srv.handleWS)
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		log.Printf("[RDP] failed to listen on %s: %v", addr, err)
-		return
-	}
-	log.Printf("[RDP] built-in remote desktop listening on http://%s (virtual IP only)", addr)
 	go func() {
+		// Add a scoped inbound firewall rule strictly for this virtual IP and port
+		ruleName := "DF-5C P2P Remote Desktop"
+		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+ruleName).Run()
+		if out, ferr := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
+			"name="+ruleName, "dir=in", "action=allow", "protocol=TCP",
+			fmt.Sprintf("localport=%d", port), "localip="+virtualIP, "profile=any").CombinedOutput(); ferr != nil {
+			log.Printf("[RDP] firewall rule note: %v (%s)", ferr, strings.TrimSpace(string(out)))
+		}
+
+		var ln net.Listener
+		var err error
+		for i := 0; i < 15; i++ {
+			ln, err = net.Listen("tcp", addr)
+			if err == nil {
+				break
+			}
+			time.Sleep(1 * time.Second)
+		}
+		if err != nil {
+			log.Printf("[RDP] failed to listen on %s after retries: %v", addr, err)
+			return
+		}
+		log.Printf("[RDP] built-in remote desktop listening on http://%s (virtual IP only)", addr)
 		if err := http.Serve(ln, mux); err != nil {
 			log.Printf("[RDP] server stopped: %v", err)
 		}
