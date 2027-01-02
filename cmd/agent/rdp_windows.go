@@ -121,6 +121,7 @@ func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
 	mux.HandleFunc("/", srv.handleIndex)
 	mux.HandleFunc("/api/login", srv.handleLogin)
 	mux.HandleFunc("/ws/rdp", srv.handleWS)
+	mux.HandleFunc("/api/upload", func(w http.ResponseWriter, r *http.Request) { handleRDPUpload(w, r, srv.validToken) })
 
 	go func() {
 		// Add a scoped inbound firewall rule strictly for this virtual IP and port
@@ -550,24 +551,28 @@ const rdpViewerHTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <title>DF-5C P2P 远程桌面</title>
 <style>
   *{box-sizing:border-box}
-  html,body{margin:0;height:100%;background:#0b1120;color:#e2e8f0;font-family:-apple-system,"Microsoft YaHei UI",sans-serif;overflow:hidden}
-  #login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0f172a}
-  .box{width:340px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  html,body{margin:0;width:100%;height:100%;height:100dvh;background:#0b1120;color:#e2e8f0;font-family:-apple-system,"Microsoft YaHei UI",sans-serif;overflow:hidden}
+  #login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0f172a;padding:16px}
+  .box{width:min(340px,100%);background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
   h2{margin:0 0 6px;font-size:18px}
   p{margin:0 0 16px;font-size:13px;color:#94a3b8}
   input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:14px;outline:none}
   button{width:100%;margin-top:12px;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;font-size:14px;cursor:pointer}
   button:hover{background:#1d4ed8}
   #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
-  #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000}
-  #screen{max-width:100%;max-height:100%;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
-  #kbBtn{position:fixed;top:8px;right:10px;width:auto;margin:0;padding:5px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:14px;display:none;z-index:11}
+  #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000;overflow:hidden}
+  #screen{width:100%;height:100%;object-fit:contain;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #stage.rotated{top:50%;left:50%;right:auto;bottom:auto;width:100dvh;width:100vh;height:100vw;transform:translate(-50%,-50%) rotate(90deg);transform-origin:center center}
+  #tools{position:fixed;top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));display:none;gap:6px;z-index:12}
+  #tools button{width:auto;margin:0;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:13px;font-weight:500;backdrop-filter:blur(4px)}
+  #tools button:active{background:#2563eb}
   #kbInput{position:fixed;opacity:0;width:1px;height:1px;top:-100px;left:-100px}
-  #bar{position:fixed;top:8px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.82);border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#cbd5e1;display:none;z-index:10}
+  #bar{position:fixed;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(15,23,42,.82);border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#cbd5e1;display:none;z-index:10;transition:opacity .35s;pointer-events:none;white-space:nowrap}
+  #bar.fade{opacity:0}
 </style>
 </head>
 <body>
@@ -581,14 +586,107 @@ const rdpViewerHTML = `<!doctype html>
   </div>
 </div>
 <div id="bar">已连接 · 点击/拖拽操作，长按右键</div>
-<button id="kbBtn" type="button">⌨</button>
+<div id="tools">
+  <button id="rotBtn" type="button" title="横屏/竖屏切换">↻ 横屏</button>
+  <button id="fsBtn" type="button" title="全屏">⛶</button>
+  <button id="upBtn" type="button" title="上传文件到被控端下载目录">↑</button>
+  <button id="kbBtn" type="button" title="软键盘">⌨</button>
+</div>
+<input id="fileInput" type="file" multiple style="display:none">
 <input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off">
 <div id="stage"><img id="screen" tabindex="0" draggable="false" alt=""></div>
 <script>
 const pwdEl = document.getElementById('pwd');
 const errEl = document.getElementById('err');
+const stage = document.getElementById('stage');
 const img = document.getElementById('screen');
-let ws = null, lastUrl = null;
+const bar = document.getElementById('bar');
+const tools = document.getElementById('tools');
+const rotBtn = document.getElementById('rotBtn');
+const fsBtn = document.getElementById('fsBtn');
+const kbBtn = document.getElementById('kbBtn');
+const upBtn = document.getElementById('upBtn');
+const fileInput = document.getElementById('fileInput');
+const kbInput = document.getElementById('kbInput');
+let ws = null, lastUrl = null, isRotated = false, barTimer = null, sessionToken = '';
+
+function showBar(msg, autoFade) {
+  bar.textContent = msg;
+  bar.style.display = 'block';
+  bar.classList.remove('fade');
+  clearTimeout(barTimer);
+  if (autoFade) barTimer = setTimeout(() => bar.classList.add('fade'), 3500);
+}
+
+function updateRotLabel() {
+  rotBtn.textContent = isRotated ? '↺ 竖屏' : '↻ 横屏';
+}
+
+function fitRotatedStage() {
+  if (!isRotated) {
+    stage.style.width = '';
+    stage.style.height = '';
+    stage.classList.remove('rotated');
+    return;
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  stage.style.width = vh + 'px';
+  stage.style.height = vw + 'px';
+  stage.classList.add('rotated');
+}
+window.addEventListener('resize', () => {
+  if (isRotated && window.innerWidth > window.innerHeight) {
+    isRotated = false;
+    fitRotatedStage();
+    updateRotLabel();
+  } else if (isRotated) {
+    fitRotatedStage();
+  }
+});
+
+async function toggleRotate() {
+  if (!isRotated) {
+    try {
+      const el = document.documentElement;
+      if (!document.fullscreenElement && el.requestFullscreen) {
+        await el.requestFullscreen().catch(() => {});
+      }
+      if (screen.orientation && screen.orientation.lock) {
+        await screen.orientation.lock('landscape');
+        if (window.innerWidth > window.innerHeight) {
+          isRotated = false;
+          fitRotatedStage();
+          updateRotLabel();
+          return;
+        }
+      }
+    } catch (_) {}
+    isRotated = true;
+    fitRotatedStage();
+    updateRotLabel();
+  } else {
+    isRotated = false;
+    fitRotatedStage();
+    updateRotLabel();
+    try {
+      if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+    } catch (_) {}
+  }
+}
+
+async function toggleFullscreen() {
+  try {
+    const el = document.documentElement;
+    if (!document.fullscreenElement && el.requestFullscreen) {
+      await el.requestFullscreen();
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      await document.exitFullscreen();
+    } else if (!document.webkitFullscreenElement && el.webkitRequestFullscreen) {
+      el.webkitRequestFullscreen();
+    }
+  } catch (_) {}
+}
 
 async function login() {
   errEl.textContent = '';
@@ -603,20 +701,28 @@ async function login() {
     return;
   }
   document.getElementById('login').style.display = 'none';
-  document.getElementById('stage').style.display = 'flex';
-  document.getElementById('bar').style.display = 'block';
-  document.getElementById('kbBtn').style.display = 'block';
+  stage.style.display = 'flex';
+  tools.style.display = 'flex';
+  showBar('已连接 · 点击/拖拽操作，长按右键', true);
+  sessionToken = d.token;
   startWS(d.token);
 }
 
 function btnName(b) { return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left'); }
-function norm(e) {
+function mapCoords(clientX, clientY) {
   const r = img.getBoundingClientRect();
+  if (isRotated) {
+    return {
+      x: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1))),
+      y: Math.max(0, Math.min(1, 1 - (clientX - r.left) / (r.width || 1)))
+    };
+  }
   return {
-    x: Math.max(0, Math.min(1, (e.clientX - r.left) / (r.width || 1))),
-    y: Math.max(0, Math.min(1, (e.clientY - r.top) / (r.height || 1)))
+    x: Math.max(0, Math.min(1, (clientX - r.left) / (r.width || 1))),
+    y: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1)))
   };
 }
+function norm(e) { return mapCoords(e.clientX, e.clientY); }
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 
 function startWS(token) {
@@ -630,10 +736,46 @@ function startWS(token) {
     lastUrl = url;
   };
   ws.onclose = () => {
-    document.getElementById('bar').textContent = '连接已断开，刷新页面重试';
+    showBar('连接已断开，刷新页面重试', false);
   };
 }
 
+upBtn.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
+fileInput.addEventListener('change', () => {
+  const files = fileInput.files;
+  if (!files || !files.length) return;
+  if (!sessionToken) { showBar('请先登录后再上传', true); return; }
+  const fd = new FormData();
+  for (let i = 0; i < files.length; i++) fd.append('file', files[i]);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload?token=' + encodeURIComponent(sessionToken), true);
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) {
+      const pct = Math.round((e.loaded / e.total) * 100);
+      showBar('正在上传到下载目录... ' + pct + '%', false);
+    }
+  };
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+    if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+      const first = data.saved && data.saved[0];
+      const label = data.count === 1 && first
+        ? (first.split
+            ? ('已自动切片保存: ' + first.name + ' (' + (first.parts ? first.parts.length : 2) + ' 卷，见 .merge.txt)')
+            : ('已保存到下载目录: ' + first.name))
+        : ('已上传 ' + data.count + ' 个文件到下载目录');
+      showBar(label, true);
+    } else {
+      showBar('上传失败: ' + (data.error || ('HTTP ' + xhr.status)), true);
+    }
+  };
+  xhr.onerror = () => showBar('上传失败：网络异常或连接已断开', true);
+  showBar('正在准备上传...', false);
+  xhr.send(fd);
+});
+rotBtn.addEventListener('click', toggleRotate);
+fsBtn.addEventListener('click', toggleFullscreen);
 img.addEventListener('contextmenu', e => e.preventDefault());
 img.addEventListener('mousemove', e => { const p = norm(e); send({type:'move', x:p.x, y:p.y}); });
 img.addEventListener('mousedown', e => { img.focus(); const p = norm(e); send({type:'down', x:p.x, y:p.y, btn:btnName(e.button)}); });
@@ -642,8 +784,6 @@ img.addEventListener('wheel', e => { e.preventDefault(); send({type:'wheel', del
 window.addEventListener('keydown', e => { if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keydown', vk: e.keyCode}); } });
 window.addEventListener('keyup', e => { if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keyup', vk: e.keyCode}); } });
 
-const kbBtn = document.getElementById('kbBtn');
-const kbInput = document.getElementById('kbInput');
 kbBtn.addEventListener('click', () => { kbInput.focus(); });
 kbInput.addEventListener('input', () => {
   const val = kbInput.value;
@@ -659,13 +799,7 @@ kbInput.addEventListener('input', () => {
 
 // Mobile touch support: tap=left click, drag=left drag, long press=right click
 let tTimer = null, tStart = null, tMoved = false, tLong = false, tDown = false;
-function tPoint(t) {
-  const r = img.getBoundingClientRect();
-  return {
-    x: Math.max(0, Math.min(1, (t.clientX - r.left) / (r.width || 1))),
-    y: Math.max(0, Math.min(1, (t.clientY - r.top) / (r.height || 1)))
-  };
-}
+function tPoint(t) { return mapCoords(t.clientX, t.clientY); }
 img.addEventListener('touchstart', e => {
   if (e.touches.length !== 1) return;
   e.preventDefault();

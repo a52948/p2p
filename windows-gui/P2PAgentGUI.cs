@@ -77,6 +77,8 @@ namespace DF5CP2PGUI
         private CheckBox chkRdpEnabled;
         private TextBox txtRdpPass;
         private TextBox txtRdpPort;
+        private bool rdpListening = false;
+        private bool suppressRdpAutoRestart = false;
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunRegName = "DF-5C P2P";
         private ComboBox cmbMode;
@@ -284,7 +286,7 @@ namespace DF5CP2PGUI
             {
                 Text = "● 状态：未连接",
                 Dock = DockStyle.Right,
-                Width = 260,
+                Width = 340,
                 Padding = new Padding(0, 0, 10, 0),
                 TextAlign = ContentAlignment.MiddleRight,
                 Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
@@ -448,9 +450,29 @@ namespace DF5CP2PGUI
             };
             chkRdpEnabled.CheckedChanged += (s, e) =>
             {
+                if (suppressRdpAutoRestart) return;
+                SaveConfig();
                 if (IsAgentRunning())
                 {
-                    AppendLog("[GUI] 被控远程桌面设置已更改，断开并重连 VPN 后生效。");
+                    if (chkRdpEnabled.Checked && string.IsNullOrWhiteSpace(txtRdpPass.Text))
+                    {
+                        AppendLog("[GUI] 已保存配置，请先填写被控密码后再重连（密码为空会自动禁用被控）。");
+                        return;
+                    }
+                    AppendLog("[GUI] 被控远程桌面设置已更改，已保存配置并自动重连...");
+                    StopAgent();
+                    var restartTimer = new System.Windows.Forms.Timer { Interval = 400 };
+                    restartTimer.Tick += (ts, te) =>
+                    {
+                        restartTimer.Stop();
+                        restartTimer.Dispose();
+                        StartAgent();
+                    };
+                    restartTimer.Start();
+                }
+                else
+                {
+                    AppendLog("[GUI] 已保存被控远程桌面设置到 agent.json。");
                 }
             };
             pnlConfig.Controls.Add(chkRdpEnabled);
@@ -496,7 +518,7 @@ namespace DF5CP2PGUI
             };
             lvPeers.Columns.Add("节点名", 104);
             lvPeers.Columns.Add("虚拟 IP", 104);
-            lvPeers.Columns.Add("模式", 66);
+            lvPeers.Columns.Add("模式", 84);
             lvPeers.Columns.Add("公网/直连 IP:端口", 160);
             lvPeers.Columns.Add("局域网 IP:端口", 150);
             lvPeers.Columns.Add("开放端口", 130);
@@ -1088,17 +1110,42 @@ namespace DF5CP2PGUI
             }
         }
 
+        private void RefreshStatusLabel()
+        {
+            if (!statRunning)
+            {
+                lblStatus.Text = "● 状态：未连接";
+                lblStatus.ForeColor = Color.FromArgb(100, 116, 139);
+                trayIcon.Text = "DF-5C P2P - 未连接";
+                return;
+            }
+            string statusText = string.IsNullOrEmpty(myVirtualIp) ? "● 运行中" : ("● 运行中 · " + myVirtualIp);
+#if !LITE
+            if (rdpListening)
+            {
+                statusText += " · 被控✓";
+                trayIcon.Text = "DF-5C P2P - 运行中（被控已开）";
+            }
+            else
+            {
+                trayIcon.Text = "DF-5C P2P - 运行中";
+            }
+#else
+            trayIcon.Text = "DF-5C P2P - 运行中";
+#endif
+            lblStatus.Text = statusText;
+            lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+        }
+
         private void UpdateRunningState(bool running)
         {
             statRunning = running;
             if (running)
             {
-                lblStatus.Text = string.IsNullOrEmpty(myVirtualIp) ? "● 状态：运行中" : ("● 运行中 · " + myVirtualIp);
-                lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+                RefreshStatusLabel();
                 btnToggle.Text = "断开 VPN";
                 btnToggle.BackColor = Color.FromArgb(220, 38, 38);
                 trayToggleItem.Text = "断开 VPN";
-                trayIcon.Text = "DF-5C P2P - 运行中";
             }
             else
             {
@@ -1108,12 +1155,11 @@ namespace DF5CP2PGUI
                 statLossPct = 0;
                 statOnlinePeers = 0;
                 myVirtualIp = "";
-                lblStatus.Text = "● 状态：未连接";
-                lblStatus.ForeColor = Color.FromArgb(100, 116, 139);
+                rdpListening = false;
+                RefreshStatusLabel();
                 btnToggle.Text = "连接 VPN";
                 btnToggle.BackColor = Color.FromArgb(37, 99, 235);
                 trayToggleItem.Text = "连接 VPN";
-                trayIcon.Text = "DF-5C P2P - 未连接";
             }
             if (cardSpeed != null) cardSpeed.Invalidate();
             if (cardQuality != null) cardQuality.Invalidate();
@@ -1159,9 +1205,27 @@ namespace DF5CP2PGUI
                     SafeInvoke(() =>
                     {
                         myVirtualIp = vip;
-                        if (statRunning) lblStatus.Text = "● 运行中 · " + myVirtualIp;
+                        RefreshStatusLabel();
                     });
                 }
+            }
+            if (line.IndexOf("[RDP] built-in remote desktop listening", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                SafeInvoke(() =>
+                {
+                    rdpListening = true;
+                    RefreshStatusLabel();
+                });
+            }
+            else if (line.IndexOf("[RDP] remote_desktop_enabled=true but password is empty", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     line.IndexOf("[RDP] failed to listen", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     line.IndexOf("[RDP] server stopped", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                SafeInvoke(() =>
+                {
+                    rdpListening = false;
+                    RefreshStatusLabel();
+                });
             }
             AppendLog(line);
         }
@@ -1182,7 +1246,7 @@ namespace DF5CP2PGUI
             if (!string.IsNullOrEmpty(vipFromStats) && vipFromStats != myVirtualIp)
             {
                 myVirtualIp = vipFromStats;
-                lblStatus.Text = "● 运行中 · " + myVirtualIp;
+                RefreshStatusLabel();
             }
 
             txSpeedHist.Add(statTxBps);
@@ -1528,8 +1592,28 @@ namespace DF5CP2PGUI
                     lanText = string.Join(", ", items.ToArray());
                 }
 
+                string modeText;
+                Color modeColor;
+                if (string.Equals(mode, "DIRECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    modeText = "直连";
+                    modeColor = Color.FromArgb(22, 163, 74);
+                }
+                else if (mode == "RELAY*" || (cmbMode != null && cmbMode.SelectedIndex == 1))
+                {
+                    modeText = "手动中继";
+                    modeColor = Color.FromArgb(217, 119, 6);
+                }
+                else
+                {
+                    modeText = "自动中继";
+                    modeColor = Color.FromArgb(71, 85, 105);
+                }
+
                 string ports = openPortsCache.ContainsKey(vip) ? openPortsCache[vip] : "未检测";
-                var lvi = new ListViewItem(new[] { id, vip, mode, pubAddr, lanText, ports });
+                var lvi = new ListViewItem(new[] { id, vip, modeText, pubAddr, lanText, ports });
+                lvi.UseItemStyleForSubItems = false;
+                lvi.SubItems[2].ForeColor = modeColor;
                 if (selectedId != null && id == selectedId) lvi.Selected = true;
                 lvPeers.Items.Add(lvi);
             }
@@ -2536,10 +2620,18 @@ namespace DF5CP2PGUI
                 cmbMode.SelectedIndex = (modeVal == "relay") ? 1 : 0;
                 chkDebug.Checked = Regex.IsMatch(json, "\"debug\"\\s*:\\s*true");
 #if !LITE
-                chkRdpEnabled.Checked = Regex.IsMatch(json, "\"remote_desktop_enabled\"\\s*:\\s*true");
-                txtRdpPass.Text = ExtractJsonString(json, "remote_desktop_password", "");
-                var pm = Regex.Match(json, "\"remote_desktop_port\"\\s*:\\s*(\\d+)");
-                txtRdpPort.Text = pm.Success ? pm.Groups[1].Value : "5980";
+                suppressRdpAutoRestart = true;
+                try
+                {
+                    chkRdpEnabled.Checked = Regex.IsMatch(json, "\"remote_desktop_enabled\"\\s*:\\s*true");
+                    txtRdpPass.Text = ExtractJsonString(json, "remote_desktop_password", "");
+                    var pm = Regex.Match(json, "\"remote_desktop_port\"\\s*:\\s*(\\d+)");
+                    txtRdpPort.Text = pm.Success ? pm.Groups[1].Value : "5980";
+                }
+                finally
+                {
+                    suppressRdpAutoRestart = false;
+                }
 #endif
             }
             catch (Exception ex)
