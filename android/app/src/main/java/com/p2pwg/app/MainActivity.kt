@@ -517,17 +517,29 @@ class MainActivity : AppCompatActivity() {
         } else {
             "检测端口（请先输入端口）"
         }
-        val items = arrayOf("复制虚拟 IP ($vip)", scanLabel)
+        val items = arrayOf("远程桌面（免确认）", "复制虚拟 IP ($vip)", scanLabel)
         AlertDialog.Builder(this)
             .setTitle(id)
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> {
+                        if (vip.isBlank()) {
+                            Toast.makeText(this, "该节点暂无虚拟 IP", Toast.LENGTH_SHORT).show()
+                            return@setItems
+                        }
+                        val url = "http://$vip:5980/"
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+                        } catch (ex: Exception) {
+                            Toast.makeText(this, "无法打开浏览器: ${ex.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    1 -> {
                         val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cb.setPrimaryClip(ClipData.newPlainText("virtual_ip", vip))
                         Toast.makeText(this, "已复制 $id 的虚拟 IP: $vip", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> {
+                    2 -> {
                         if (extraPorts.isEmpty()) {
                             Toast.makeText(this, "请先在上方输入要检测的端口（如 22, 3389）", Toast.LENGTH_SHORT).show()
                             return@setItems

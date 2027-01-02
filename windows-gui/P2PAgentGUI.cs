@@ -1787,7 +1787,10 @@ namespace DF5CP2PGUI
 #if !LITE
             var rdpItem = new ToolStripMenuItem("远程桌面（内置免确认）");
             rdpItem.Click += (s, e) => LaunchBuiltinRemoteDesktop(id, vip);
+            var sshItem = new ToolStripMenuItem("SSH 终端连接（22）");
+            sshItem.Click += (s, e) => LaunchForPort(id, vip, 22);
             peerMenu.Items.Add(rdpItem);
+            peerMenu.Items.Add(sshItem);
             peerMenu.Items.Add(new ToolStripSeparator());
 #endif
 
@@ -1800,7 +1803,7 @@ namespace DF5CP2PGUI
 #endif
             peerMenu.Items.Add(scanItem);
 
-            var relayItem = new ToolStripMenuItem("切换 " + id + " 为中继（秒切并通知对端）");
+            var relayItem = new ToolStripMenuItem("切换 " + id + " 为中继");
             relayItem.Click += (s, e) => SendPeerMode(id, "relay");
             var p2pItem = new ToolStripMenuItem("恢复 " + id + " 为 P2P 直连");
             p2pItem.Click += (s, e) => SendPeerMode(id, "p2p");

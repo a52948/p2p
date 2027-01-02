@@ -4,11 +4,15 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +30,108 @@ func isInteractiveTTY() bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
+func promptLine(r *bufio.Reader, label, defVal string, required bool) string {
+	for {
+		if defVal != "" {
+			fmt.Printf("%s [%s]: ", label, defVal)
+		} else {
+			fmt.Printf("%s: ", label)
+		}
+		line, _ := r.ReadString('\n')
+		v := strings.TrimSpace(line)
+		if v == "" {
+			v = defVal
+		}
+		if required && v == "" {
+			fmt.Println("  此项不能为空，请重新输入。")
+			continue
+		}
+		return v
+	}
+}
+
+func promptYesNo(r *bufio.Reader, label string, defYes bool) bool {
+	hint := "[y/N]"
+	if defYes {
+		hint = "[Y/n]"
+	}
+	fmt.Printf("%s %s: ", label, hint)
+	line, _ := r.ReadString('\n')
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "" {
+		return defYes
+	}
+	return ans == "y" || ans == "yes"
+}
+
+// maybeGuidedSetup runs an interactive setup wizard when cfgPath doesn't exist on Linux.
+func maybeGuidedSetup(cfgPath string) bool {
+	if !isInteractiveTTY() {
+		return false
+	}
+
+	r := bufio.NewReader(os.Stdin)
+	var rb [3]byte
+	_, _ = rand.Read(rb[:])
+	defNode := "linux-" + hex.EncodeToString(rb[:])
+
+	fmt.Println("\n=== DF-5C P2P Linux 客户端引导式配置 ===")
+	fmt.Printf("未找到配置文件 %s，请按提示输入必要参数：\n\n", cfgPath)
+
+	serverURL := promptLine(r, "中心节点 URL（如 https://vpn.example.com）", "", true)
+	network := promptLine(r, "Network ID", "my-lan", true)
+	nodeID := promptLine(r, "本机 Node ID", defNode, true)
+	token := promptLine(r, "认证 Token（可留空）", "", false)
+	obfsPSK := promptLine(r, "混淆密钥 (obfs_psk)", "", true)
+	mode := strings.ToLower(promptLine(r, "连接模式 (p2p / relay)", "p2p", true))
+	if mode != "relay" {
+		mode = "p2p"
+	}
+	insecure := promptYesNo(r, "跳过 TLS 证书校验?", false)
+
+	cfg := AgentConfig{
+		ServerURL:          serverURL,
+		Network:            network,
+		NodeID:             nodeID,
+		Token:              token,
+		ObfsPSK:            obfsPSK,
+		TUNName:            defaultTUNName,
+		UDPBindAddr:        "0.0.0.0:0",
+		InsecureSkipVerify: insecure,
+		Mode:               mode,
+	}
+
+	// Auto-detect X11 desktop and offer built-in unattended remote desktop
+	if disp, _ := detectLinuxX11Display(); disp != "" {
+		if promptYesNo(r, fmt.Sprintf("检测到 X11 桌面 (%s)，是否开启内置远程桌面被控?", disp), true) {
+			pwd := promptLine(r, "被控密码（用于远程连接校验）", "", true)
+			portStr := promptLine(r, "远程桌面端口", strconv.Itoa(defaultRDPPort), true)
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				port = defaultRDPPort
+			}
+			cfg.RemoteDesktopEnabled = true
+			cfg.RemoteDesktopPassword = pwd
+			cfg.RemoteDesktopPort = port
+		}
+	}
+
+	if dir := filepath.Dir(cfgPath); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0700)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		fmt.Printf("生成配置失败: %v\n", err)
+		return false
+	}
+	if err := os.WriteFile(cfgPath, data, 0600); err != nil {
+		fmt.Printf("写入配置 %s 失败: %v\n", cfgPath, err)
+		return false
+	}
+	fmt.Printf("\n已保存配置到: %s (权限 0600)\n", cfgPath)
+	return true
+}
+
 // maybeInstallAgentService prompts interactive Linux users once to install
 // the agent as a systemd service enabled on boot.
 func maybeInstallAgentService(cfgPath, modeFlag string, debugFlag bool) bool {
@@ -36,6 +142,7 @@ func maybeInstallAgentService(cfgPath, modeFlag string, debugFlag bool) bool {
 		return false
 	}
 	if os.Geteuid() != 0 {
+		fmt.Println("\n提示: 使用 sudo 运行可将其安装为系统服务并开机自启。")
 		return false
 	}
 

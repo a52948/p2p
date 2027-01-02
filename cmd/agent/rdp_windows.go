@@ -36,6 +36,7 @@ const (
 	smCXScreen = 0
 	smCYScreen = 1
 	srcCopy    = 0x00CC0020
+	captureBlt = 0x40000000
 	biRGB      = 0
 
 	mouseEventLeftDown   = 0x0002
@@ -57,7 +58,9 @@ var (
 	procReleaseDC        = rdpUser32.NewProc("ReleaseDC")
 	procSetCursorPos     = rdpUser32.NewProc("SetCursorPos")
 	procMouseEvent       = rdpUser32.NewProc("mouse_event")
-	procKeybdEvent       = rdpUser32.NewProc("keybd_event")
+	procKeybdEvent         = rdpUser32.NewProc("keybd_event")
+	procSetProcessDPIAware = rdpUser32.NewProc("SetProcessDPIAware")
+	rdpDPIOnce             sync.Once
 
 	procCreateCompatibleDC     = rdpGdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC               = rdpGdi32.NewProc("DeleteDC")
@@ -268,21 +271,34 @@ func (s *rdpServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	var writeMu sync.Mutex
 	done := make(chan struct{})
 
-	// Frame sender goroutine (~12 FPS JPEG)
+	rdpDPIOnce.Do(func() { _, _, _ = procSetProcessDPIAware.Call() })
+	log.Printf("[RDP] viewer connected from %s", rdpClientIP(r))
+
+	// Frame sender goroutine (~4 FPS, downscaled to max 1280px width for smooth RELAY performance)
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(85 * time.Millisecond)
-		defer ticker.Stop()
-		for range ticker.C {
-			jpg, err := captureScreenJPEG(60)
+		sendOne := func() error {
+			jpg, err := captureScreenJPEG(48)
 			if err != nil {
-				return
+				log.Printf("[RDP] captureScreenJPEG error: %v", err)
+				return err
 			}
 			writeMu.Lock()
-			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			err = writeWSFrame(conn, 2, jpg)
 			writeMu.Unlock()
 			if err != nil {
+				log.Printf("[RDP] writeWSFrame error: %v", err)
+			}
+			return err
+		}
+		if err := sendOne(); err != nil {
+			return
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := sendOne(); err != nil {
 				return
 			}
 		}
@@ -347,9 +363,9 @@ func captureScreenJPEG(quality int) ([]byte, error) {
 	defer procDeleteObject.Call(bmp)
 
 	old, _, _ := procSelectObject.Call(memDC, bmp)
-	defer procSelectObject.Call(memDC, old)
-
-	ok, _, _ := procBitBlt.Call(memDC, 0, 0, uintptr(w), uintptr(h), hdc, 0, 0, srcCopy)
+	ok, _, _ := procBitBlt.Call(memDC, 0, 0, uintptr(w), uintptr(h), hdc, 0, 0, srcCopy|captureBlt)
+	// Win32 GDI requirement: deselect bmp from memDC before calling GetDIBits!
+	procSelectObject.Call(memDC, old)
 	if ok == 0 {
 		return nil, fmt.Errorf("BitBlt failed")
 	}
@@ -368,14 +384,36 @@ func captureScreenJPEG(quality int) ([]byte, error) {
 		return nil, fmt.Errorf("GetDIBits failed")
 	}
 
-	// Convert BGRA -> RGBA for stdlib image/jpeg
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	// Downscale if wider than 1280px so JPEG stays compact over RELAY
+	outW, outH := w, h
+	if outW > 1280 {
+		outH = h * 1280 / w
+		outW = 1280
+	}
+	img := image.NewRGBA(image.Rect(0, 0, outW, outH))
 	pix := img.Pix
-	for i := 0; i < len(buf); i += 4 {
-		pix[i+0] = buf[i+2] // R
-		pix[i+1] = buf[i+1] // G
-		pix[i+2] = buf[i+0] // B
-		pix[i+3] = 255      // A
+	if outW == w && outH == h {
+		for i := 0; i < len(buf); i += 4 {
+			pix[i+0] = buf[i+2] // R
+			pix[i+1] = buf[i+1] // G
+			pix[i+2] = buf[i+0] // B
+			pix[i+3] = 255      // A
+		}
+	} else {
+		for y := 0; y < outH; y++ {
+			sy := y * h / outH
+			rowDst := y * outW * 4
+			rowSrc := sy * w * 4
+			for x := 0; x < outW; x++ {
+				sx := x * w / outW
+				si := rowSrc + sx*4
+				di := rowDst + x*4
+				pix[di+0] = buf[si+2]
+				pix[di+1] = buf[si+1]
+				pix[di+2] = buf[si+0]
+				pix[di+3] = 255
+			}
+		}
 	}
 
 	var out bytes.Buffer
@@ -526,7 +564,9 @@ const rdpViewerHTML = `<!doctype html>
   button:hover{background:#1d4ed8}
   #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
   #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000}
-  #screen{max-width:100%;max-height:100%;outline:none;cursor:crosshair;user-select:none}
+  #screen{max-width:100%;max-height:100%;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #kbBtn{position:fixed;top:8px;right:10px;width:auto;margin:0;padding:5px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:14px;display:none;z-index:11}
+  #kbInput{position:fixed;opacity:0;width:1px;height:1px;top:-100px;left:-100px}
   #bar{position:fixed;top:8px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.82);border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#cbd5e1;display:none;z-index:10}
 </style>
 </head>
@@ -540,7 +580,9 @@ const rdpViewerHTML = `<!doctype html>
     <div id="err"></div>
   </div>
 </div>
-<div id="bar">已连接 · 点击画面后可使用鼠标与键盘</div>
+<div id="bar">已连接 · 点击/拖拽操作，长按右键</div>
+<button id="kbBtn" type="button">⌨</button>
+<input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off">
 <div id="stage"><img id="screen" tabindex="0" draggable="false" alt=""></div>
 <script>
 const pwdEl = document.getElementById('pwd');
@@ -563,6 +605,7 @@ async function login() {
   document.getElementById('login').style.display = 'none';
   document.getElementById('stage').style.display = 'flex';
   document.getElementById('bar').style.display = 'block';
+  document.getElementById('kbBtn').style.display = 'block';
   startWS(d.token);
 }
 
@@ -598,6 +641,80 @@ img.addEventListener('mouseup', e => { const p = norm(e); send({type:'up', x:p.x
 img.addEventListener('wheel', e => { e.preventDefault(); send({type:'wheel', delta: e.deltaY < 0 ? 120 : -120}); }, {passive:false});
 window.addEventListener('keydown', e => { if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keydown', vk: e.keyCode}); } });
 window.addEventListener('keyup', e => { if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keyup', vk: e.keyCode}); } });
+
+const kbBtn = document.getElementById('kbBtn');
+const kbInput = document.getElementById('kbInput');
+kbBtn.addEventListener('click', () => { kbInput.focus(); });
+kbInput.addEventListener('input', () => {
+  const val = kbInput.value;
+  kbInput.value = '';
+  for (let i = 0; i < val.length; i++) {
+    const code = val.toUpperCase().charCodeAt(i);
+    if (code >= 32 && code <= 126) {
+      send({type:'keydown', vk: code});
+      send({type:'keyup', vk: code});
+    }
+  }
+});
+
+// Mobile touch support: tap=left click, drag=left drag, long press=right click
+let tTimer = null, tStart = null, tMoved = false, tLong = false, tDown = false;
+function tPoint(t) {
+  const r = img.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(1, (t.clientX - r.left) / (r.width || 1))),
+    y: Math.max(0, Math.min(1, (t.clientY - r.top) / (r.height || 1)))
+  };
+}
+img.addEventListener('touchstart', e => {
+  if (e.touches.length !== 1) return;
+  e.preventDefault();
+  const t = e.touches[0];
+  const p = tPoint(t);
+  tStart = {x: t.clientX, y: t.clientY, p};
+  tMoved = false; tLong = false; tDown = false;
+  send({type:'move', x:p.x, y:p.y});
+  clearTimeout(tTimer);
+  tTimer = setTimeout(() => {
+    if (!tMoved) {
+      tLong = true;
+      send({type:'down', x:p.x, y:p.y, btn:'right'});
+      send({type:'up', x:p.x, y:p.y, btn:'right'});
+    }
+  }, 550);
+}, {passive:false});
+img.addEventListener('touchmove', e => {
+  if (e.touches.length !== 1 || !tStart) return;
+  e.preventDefault();
+  const t = e.touches[0];
+  const p = tPoint(t);
+  if (!tMoved && Math.hypot(t.clientX - tStart.x, t.clientY - tStart.y) > 10) {
+    tMoved = true;
+    clearTimeout(tTimer);
+    if (!tLong) {
+      tDown = true;
+      send({type:'down', x:tStart.p.x, y:tStart.p.y, btn:'left'});
+    }
+  }
+  if (tMoved && !tLong) send({type:'move', x:p.x, y:p.y});
+}, {passive:false});
+function endTouch(e) {
+  clearTimeout(tTimer);
+  if (!tStart) return;
+  const t = (e.changedTouches && e.changedTouches[0]) || null;
+  const p = t ? tPoint(t) : tStart.p;
+  if (!tLong) {
+    if (tDown) {
+      send({type:'up', x:p.x, y:p.y, btn:'left'});
+    } else if (!tMoved) {
+      send({type:'down', x:p.x, y:p.y, btn:'left'});
+      send({type:'up', x:p.x, y:p.y, btn:'left'});
+    }
+  }
+  tStart = null; tMoved = false; tLong = false; tDown = false;
+}
+img.addEventListener('touchend', e => { e.preventDefault(); endTouch(e); }, {passive:false});
+img.addEventListener('touchcancel', endTouch, {passive:false});
 
 document.getElementById('go').onclick = login;
 pwdEl.addEventListener('keydown', e => { if (e.key === 'Enter') login(); });

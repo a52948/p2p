@@ -1156,7 +1156,12 @@ func main() {
 
 	b, err := os.ReadFile(*cfgPath)
 	if err != nil {
-		log.Fatalf("read config %s: %v", *cfgPath, err)
+		if os.IsNotExist(err) && !*noPrompt && maybeGuidedSetup(*cfgPath) {
+			b, err = os.ReadFile(*cfgPath)
+		}
+		if err != nil {
+			log.Fatalf("read config %s: %v", *cfgPath, err)
+		}
 	}
 	var cfg AgentConfig
 	if err := json.Unmarshal(b, &cfg); err != nil {

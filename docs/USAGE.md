@@ -1,0 +1,118 @@
+# DF-5C P2P 详细使用说明
+
+## 一、核心机制与组网特性
+
+- **中心节点纯 HTTPS（单端口 443）**：Go 服务端默认监听 `:8080`（HTTP），推荐通过 Nginx / Caddy 反代暴露 `443` HTTPS，同时承载 Web 管理后台（`/admin`）、WSS 信令（`/ws/signal`）和 WSS 兜底中继（`/ws/relay`）。
+- **管理后台与节点 Token 完全分离**：
+  - 节点 `token` **仅**用于客户端接入（`/ws/signal`、`/ws/relay`、`/api/v1/peers`）。
+  - `/admin` 后台使用独立管理员账号密码登录，**连续输错 5 次锁定该 IP 30 分钟**。
+  - 服务端将 `token`、`admin_user`、`admin_pass`（明文，`0600` 权限）、自定义网段与固定 IP 持久化到 `networks-state.json`；默认管理员账号密码为 `admin` / `admin123`（请务必修改）。
+- **按 Network 自定义 IPv4 网段**：登录 `/admin` → **「网段管理」**，可为每个 `Network` 独立设置 CIDR（`/8`–`/30`，默认 `10.10.0.0/24`）。
+- **公共 STUN 打洞 + AES-256-GCM 混淆**：中心节点无需开放 UDP 端口；数据经 AES-256-GCM + 随机 12 字节 Nonce + 0~32 字节随机填充封装。
+- **中继死连接快速自愈**：各端 WSS 中继每 **10 秒**发送一次心跳 Ping、**30 秒**无回包判定断线并在 **1 秒**后重连，避免 Cloudflare 等边缘节点半开连接长时间卡死。
+- **离线邻居与旧密钥自动清理**：`syncPeers()` 自动移除已下线节点，并在对端重连更换密钥时先移除旧公钥，避免残留节点反复触发 `invalid mac1` 握手报错。
+- **节点名冲突保护**：同一 `Network` 内不同节点使用相同 `Node ID` 时，服务端会自动下发新随机 ID（如 `win-xxxxxx` / `node-xxxxxx`）避免踢掉在线节点。
+
+## 二、Windows 客户端（完整版与清爽版）
+
+同一份 `windows-gui/P2PAgentGUI.cs` 通过条件编译（`/define:LITE`）同时构建两套版本：
+
+- **完整版**：包含 P2P 打洞/中继、端口检测、端口规则、应用连接、双击默认应用、内置免确认远程桌面与三张高清图表。
+- **清爽版（`LITE`）**：仅保留 P2P 打洞/中继、端口检测、双击复制 IP、高清图表、日志一键复制与关于弹窗；隐藏「端口规则」、应用连接菜单与远程桌面配置。
+
+### 通用界面操作
+- **本机虚拟 IP 常驻显示**：顶部右上角显示 `● 运行中 · 10.10.0.x`，**点击即可一键复制本机虚拟 IP**。
+- **日志栏**：底部运行日志标题栏支持 **刷新 (`↻`)、一键复制、清空、折叠/展开 (`▾`/`▴`)**。
+- **高清图表与 DPI 适配**：启动时调用 `SetProcessDPIAware()` 适配高分屏（125%/150%），图表启用 `ClearTypeGridFit`、渐变面积填充、圆角线帽与环心数值展示。
+- **开机自启与托盘**：支持关闭窗口缩小到托盘，勾选「开机自启」（`--autostart`）。
+
+### 端口检测三种入口（自动去重）
+1. 行内蓝色 **「检测」** / 回车：仅检测**当前输入框**。
+2. 右键邻居 **「检测 `<节点>` 应用端口」**：仅检测**该邻居专属应用端口**（不含全局）。
+3. 顶部 **「检测端口」**：检测**全局规则 + 该邻居专属规则 + 下拉历史 + 当前输入框**。
+
+### 完整版应用连接与双击规则
+- 双击 **IP 列**（虚拟 IP / 公网或直连 IP / 局域网 IP）复制地址；右键邻居可设置 **「设为双击默认应用」**（持久化到 `default-rules.ini`），之后双击其他列直接拉起对应主程序（未设置时回退为端口检测）。
+- 添加/编辑规则时支持选填帐号（可留空），双击或点击连接时直接拉起对应主程序，不再弹窗询问帐号；未指定自定义 SSH 主程序时直接调用 `cmd.exe /k ssh`。
+- 端口规则支持全局 / 单邻居专属隔离（同端口专属优先）。
+
+## 三、内置免确认远程桌面（Windows / Linux X11 被控 + 全平台控制）
+
+1. **开启被控（仅 Windows 完整版）**：在「配置」中勾选 **「允许被控远程桌面（输入密码免同意）」**、设置 **被控密码** 与端口（默认 `5980`），保存后**断开并重新连接 VPN** 生效（密码留空时自动禁用）。
+2. **安全机制**：
+   - **仅绑定本机虚拟网卡 IP**，不对公网或物理局域网暴露。
+   - 启动时自动等待虚拟 IP 就绪并重试绑定（最多 15 次），同时自动添加仅限 `localip=<虚拟IP>` 和 `localport=<端口>` 的 Windows 防火墙入站放行规则。
+   - 常量时间密码校验，**连续输错 5 次锁定当前 IP 10 分钟**；密码正确后直接接管，被控端不弹窗无需确认。
+3. **控制端连接方式**：
+   - **Linux 自动检测桌面**：在 `agent.json` 中配置 `remote_desktop_enabled: true`、`remote_desktop_password`（及可选 `remote_desktop_port`，默认 `5980`）后，客户端启动时自动检测 `DISPLAY` / `/tmp/.X11-unix/X*`：
+     - **检测到 X11 桌面**：自动选用 `ffmpeg` / `import`（ImageMagick）/ `scrot` 抓屏与 `xdotool` 键鼠注入，仅绑定虚拟 IP `:5980`（未装 `xdotool` 时仅可观看画面；Wayland 桌面需切回 X11 或走 VNC/SSH）。
+     - **未检测到桌面（纯命令行服务器）**：不开启桌面服务，仅日志提示并保持 SSH/终端模式。
+   - **Windows**：右键邻居可直接选择 **「远程桌面（内置免确认）」**（画面控制，优先 Edge/Chrome 独立窗打开）或 **「SSH 终端连接（22）」**（命令行控制）。
+   - **安卓 App**：点击邻居节点弹出菜单，选择 **「远程桌面（免确认）」** 一键打开浏览器。
+   - **其他平台浏览器**：访问 `http://<对方虚拟IP>:5980/`。
+4. **手机触控与限制**：
+   - 内嵌网页已适配手机触控：**单点=左键、滑动=按住拖拽、长按（550ms）=右键**，右上角 **`⌨` 按钮**可唤起软键盘输入字符。
+   - 基于用户态 GDI 抓屏与键鼠注入（自动 DPI 适配、最大 `1280px` 宽压缩、~4 fps 适配中继链路），适用于普通桌面会话；UAC 提权弹窗、锁屏及 `Ctrl+Alt+Del` 界面无法直接接管。
+
+## 四、Go 服务端运行与 Nginx 反代
+
+```bash
+./p2p-server-linux-amd64 \
+  -addr :8080 \
+  -token "你的节点Token" \
+  -admin-user "admin" \
+  -admin-pass "你的后台强密码"
+```
+
+- 命令行或 `-config` JSON 传入的参数会覆盖并持久化到 `networks-state.json`；未传时沿用已保存的值。
+- 也可直接编辑 `networks-state.json` 后重启服务。
+
+Nginx HTTPS 反代参考：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name vpn.example.com;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}
+```
+
+访问 `https://vpn.example.com/admin`，使用 `admin_user` / `admin_pass` 登录管理后台。
+
+Linux 客户端直接执行 `sudo ./p2p-agent-linux-amd64`（无需事先手写 `agent.json`）会进入**引导式安装向导**：
+1. 依次提示输入中心节点 URL、`Network ID`、`Node ID`、`Token`、`obfs_psk`、连接模式及 TLS 校验选项。
+2. 若自动检测到 X11 桌面环境，会额外询问是否开启内置远程桌面被控并设置被控密码与端口（默认 `5980`）。
+3. 自动保存为 `agent.json`（权限 `0600`），随后询问**是否安装为 systemd 系统服务并加入开机自启**（`df5c-p2p.service`）。
+
+Linux 服务端交互式启动同样支持安装 `df5c-p2ps` 自启服务；如需脚本化无交互运行，可追加 `-no-prompt`。
+
+## 五、macOS 命令行客户端
+
+```bash
+chmod +x p2p-agent-darwin-arm64   # Intel 芯片请换成 amd64
+xattr -d com.apple.quarantine p2p-agent-darwin-arm64 2>/dev/null || true
+sudo ./p2p-agent-darwin-arm64 -config agent.json
+```
+
+macOS 会自动创建 `utunX` 虚拟网卡并配置虚拟网段路由（无需付费开发者签名）。
+
+## 六、常见问题排查
+
+- **日志反复出现 `Received packet with invalid mac1`**：通常是两端版本不一致，旧版客户端未清理对端重连更换密钥后的旧公钥。将旧端断开重连一次即可临时消除，更新至新版后永久避免。
+- **远程桌面浏览器打开失败**：先确认控制端 `ping <对方虚拟IP>` 能通，再检查被控端日志是否打印 `[RDP] built-in remote desktop listening on http://<虚拟IP>:5980 (virtual IP only)`。
+- **远程桌面登录后黑屏**：请确保被控端已更新至修复 Win32 GDI `GetDIBits` 顺序与 `CAPTUREBLT` 后的版本；若仍异常，查看被控端 `[RDP]` 日志中的具体报错信息。
+- **Windows 7 SP1 无法启动或无法加载 `wintun.dll`**：请按 [`docs/WIN7.md`](WIN7.md) 安装前置补丁与 .NET Framework 4.8。

@@ -1,0 +1,613 @@
+//go:build linux
+
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultRDPPort   = 5980
+	rdpMaxFailures   = 5
+	rdpLockoutPeriod = 10 * time.Minute
+	rdpSessionTTL    = 12 * time.Hour
+)
+
+type rdpLoginState struct {
+	Failures int
+	LockedTo time.Time
+}
+
+type rdpInputEvent struct {
+	Type  string  `json:"type"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Btn   string  `json:"btn"`
+	Delta int32   `json:"delta"`
+	VK    uint32  `json:"vk"`
+}
+
+type linuxRDPServer struct {
+	password   string
+	display    string
+	xauthority string
+	captureCmd string // "ffmpeg", "import", or "scrot"
+	hasXdoto   bool
+	screenW    int
+	screenH    int
+	mu         sync.Mutex
+	attempts   map[string]*rdpLoginState
+	sessions   map[string]time.Time
+}
+
+func detectLinuxX11Display() (string, string) {
+	if d := strings.TrimSpace(os.Getenv("DISPLAY")); d != "" {
+		return d, strings.TrimSpace(os.Getenv("XAUTHORITY"))
+	}
+	matches, _ := filepath.Glob("/tmp/.X11-unix/X*")
+	for _, m := range matches {
+		base := filepath.Base(m)
+		if strings.HasPrefix(base, "X") && len(base) > 1 {
+			disp := ":" + strings.TrimPrefix(base, "X")
+			return disp, strings.TrimSpace(os.Getenv("XAUTHORITY"))
+		}
+	}
+	return "", ""
+}
+
+func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
+	if !a.cfg.RemoteDesktopEnabled {
+		return
+	}
+	pwd := strings.TrimSpace(a.cfg.RemoteDesktopPassword)
+	if pwd == "" {
+		log.Printf("[RDP] remote_desktop_enabled=true but password is empty; disabled for safety")
+		return
+	}
+
+	disp, xauth := detectLinuxX11Display()
+	if disp == "" {
+		log.Printf("[RDP] no X11 desktop detected on Linux; SSH/terminal mode only")
+		return
+	}
+
+	captureCmd := ""
+	if _, err := exec.LookPath("ffmpeg"); err == nil {
+		captureCmd = "ffmpeg"
+	} else if _, err := exec.LookPath("import"); err == nil {
+		captureCmd = "import"
+	} else if _, err := exec.LookPath("scrot"); err == nil {
+		captureCmd = "scrot"
+	}
+	if captureCmd == "" {
+		log.Printf("[RDP] X11 desktop detected (%s) but no capture tool found (install ffmpeg, imagemagick, or scrot)", disp)
+		return
+	}
+
+	_, xErr := exec.LookPath("xdotool")
+	hasXdoto := xErr == nil
+	if !hasXdoto {
+		log.Printf("[RDP] warning: xdotool not found; screen viewing works, install xdotool for mouse/keyboard control")
+	}
+
+	port := a.cfg.RemoteDesktopPort
+	if port < 1 || port > 65535 {
+		port = defaultRDPPort
+	}
+	addr := fmt.Sprintf("%s:%d", virtualIP, port)
+	srv := &linuxRDPServer{
+		password:   pwd,
+		display:    disp,
+		xauthority: xauth,
+		captureCmd: captureCmd,
+		hasXdoto:   hasXdoto,
+		screenW:    1920,
+		screenH:    1080,
+		attempts:   make(map[string]*rdpLoginState),
+		sessions:   make(map[string]time.Time),
+	}
+	srv.refreshScreenSize()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", srv.handleIndex)
+	mux.HandleFunc("/api/login", srv.handleLogin)
+	mux.HandleFunc("/ws/rdp", srv.handleWS)
+
+	go func() {
+		var ln net.Listener
+		var err error
+		for i := 0; i < 10; i++ {
+			ln, err = net.Listen("tcp", addr)
+			if err == nil {
+				break
+			}
+			time.Sleep(1 * time.Second)
+		}
+		if err != nil {
+			log.Printf("[RDP] failed to listen on %s: %v", addr, err)
+			return
+		}
+		log.Printf("[RDP] Linux X11 desktop detected (%s, %s, xdotool=%v), listening on http://%s (virtual IP only)", disp, captureCmd, hasXdoto, addr)
+		if err := http.Serve(ln, mux); err != nil {
+			log.Printf("[RDP] server stopped: %v", err)
+		}
+	}()
+}
+
+func (s *linuxRDPServer) cmdEnv() []string {
+	env := append([]string{}, os.Environ()...)
+	env = append(env, "DISPLAY="+s.display)
+	if s.xauthority != "" {
+		env = append(env, "XAUTHORITY="+s.xauthority)
+	}
+	return env
+}
+
+func (s *linuxRDPServer) refreshScreenSize() {
+	if _, err := exec.LookPath("xrandr"); err != nil {
+		return
+	}
+	cmd := exec.Command("xrandr", "--current")
+	cmd.Env = s.cmdEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return
+	}
+	re := regexp.MustCompile(`current\s+(\d+)\s+x\s+(\d+)`)
+	if m := re.FindSubmatch(out); len(m) == 3 {
+		w, _ := strconv.Atoi(string(m[1]))
+		h, _ := strconv.Atoi(string(m[2]))
+		if w > 0 && h > 0 {
+			s.screenW = w
+			s.screenH = h
+		}
+	}
+}
+
+func (s *linuxRDPServer) captureJPEG() ([]byte, error) {
+	var cmd *exec.Cmd
+	switch s.captureCmd {
+	case "ffmpeg":
+		cmd = exec.Command("ffmpeg", "-loglevel", "error", "-f", "x11grab", "-i", s.display,
+			"-vframes", "1", "-vf", "scale=min(1280\\,iw):-2", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg", "-")
+		cmd.Env = s.cmdEnv()
+		return cmd.Output()
+	case "import":
+		cmd = exec.Command("import", "-display", s.display, "-window", "root", "-resize", "1280x>", "-quality", "48", "jpg:-")
+		cmd.Env = s.cmdEnv()
+		return cmd.Output()
+	default:
+		tmp := "/tmp/df5c-rdp-frame.jpg"
+		cmd = exec.Command("scrot", "-z", "-q", "48", "-o", tmp)
+		cmd.Env = s.cmdEnv()
+		if err := cmd.Run(); err != nil {
+			return nil, err
+		}
+		return os.ReadFile(tmp)
+	}
+}
+
+func (s *linuxRDPServer) applyInput(ev rdpInputEvent) {
+	if !s.hasXdoto {
+		return
+	}
+	x := int(ev.X * float64(s.screenW))
+	y := int(ev.Y * float64(s.screenH))
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	btn := "1"
+	if ev.Btn == "right" {
+		btn = "3"
+	} else if ev.Btn == "middle" {
+		btn = "2"
+	}
+
+	var cmd *exec.Cmd
+	switch ev.Type {
+	case "move":
+		cmd = exec.Command("xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y))
+	case "down":
+		cmd = exec.Command("xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "mousedown", btn)
+	case "up":
+		cmd = exec.Command("xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "mouseup", btn)
+	case "wheel":
+		wb := "4"
+		if ev.Delta < 0 {
+			wb = "5"
+		}
+		cmd = exec.Command("xdotool", "click", wb)
+	case "keydown":
+		if key := vkToXKeysym(ev.VK); key != "" {
+			cmd = exec.Command("xdotool", "keydown", key)
+		}
+	case "keyup":
+		if key := vkToXKeysym(ev.VK); key != "" {
+			cmd = exec.Command("xdotool", "keyup", key)
+		}
+	}
+	if cmd != nil {
+		cmd.Env = s.cmdEnv()
+		_ = cmd.Run()
+	}
+}
+
+func vkToXKeysym(vk uint32) string {
+	switch vk {
+	case 8:
+		return "BackSpace"
+	case 9:
+		return "Tab"
+	case 13:
+		return "Return"
+	case 16:
+		return "Shift_L"
+	case 17:
+		return "Control_L"
+	case 18:
+		return "Alt_L"
+	case 27:
+		return "Escape"
+	case 32:
+		return "space"
+	case 37:
+		return "Left"
+	case 38:
+		return "Up"
+	case 39:
+		return "Right"
+	case 40:
+		return "Down"
+	case 46:
+		return "Delete"
+	}
+	if vk >= 0x30 && vk <= 0x39 {
+		return string(rune(vk))
+	}
+	if vk >= 0x41 && vk <= 0x5A {
+		return strings.ToLower(string(rune(vk)))
+	}
+	return ""
+}
+
+func rdpLinuxClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *linuxRDPServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ip := rdpLinuxClientIP(r)
+	s.mu.Lock()
+	st := s.attempts[ip]
+	if st != nil && time.Now().Before(st.LockedTo) {
+		remain := int(time.Until(st.LockedTo).Seconds())
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf("错误次数过多，已锁定 %d 秒", remain)})
+		return
+	}
+	s.mu.Unlock()
+
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	ok := subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.password)) == 1
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !ok {
+		if s.attempts[ip] == nil {
+			s.attempts[ip] = &rdpLoginState{}
+		}
+		s.attempts[ip].Failures++
+		if s.attempts[ip].Failures >= rdpMaxFailures {
+			s.attempts[ip].Failures = 0
+			s.attempts[ip].LockedTo = time.Now().Add(rdpLockoutPeriod)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "连续输错 5 次，已锁定 10 分钟"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "被控密码错误"})
+		return
+	}
+	delete(s.attempts, ip)
+	var tb [24]byte
+	_, _ = rand.Read(tb[:])
+	token := hex.EncodeToString(tb[:])
+	s.sessions[token] = time.Now().Add(rdpSessionTTL)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
+}
+
+func (s *linuxRDPServer) validToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.sessions[token]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(s.sessions, token)
+		return false
+	}
+	return true
+}
+
+func (s *linuxRDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !s.validToken(r.URL.Query().Get("token")) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		http.Error(w, "missing websocket key", http.StatusBadRequest)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	h := sha1.New()
+	h.Write([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+	if _, err := rw.WriteString(resp); err != nil {
+		return
+	}
+	if err := rw.Flush(); err != nil {
+		return
+	}
+
+	log.Printf("[RDP] Linux viewer connected from %s", rdpLinuxClientIP(r))
+	var writeMu sync.Mutex
+	go func() {
+		sendOne := func() error {
+			jpg, err := s.captureJPEG()
+			if err != nil {
+				log.Printf("[RDP] Linux capture error: %v", err)
+				return err
+			}
+			writeMu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			err = linuxWriteWSFrame(conn, 2, jpg)
+			writeMu.Unlock()
+			if err != nil {
+				log.Printf("[RDP] Linux writeWSFrame error: %v", err)
+			}
+			return err
+		}
+		if err := sendOne(); err != nil {
+			return
+		}
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := sendOne(); err != nil {
+				return
+			}
+		}
+	}()
+
+	br := rw.Reader
+	for {
+		opcode, payload, err := linuxReadWSFrame(br)
+		if err != nil || opcode == 8 {
+			return
+		}
+		if opcode == 9 {
+			writeMu.Lock()
+			_ = linuxWriteWSFrame(conn, 10, payload)
+			writeMu.Unlock()
+			continue
+		}
+		if opcode != 1 {
+			continue
+		}
+		var ev rdpInputEvent
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			continue
+		}
+		s.applyInput(ev)
+	}
+}
+
+func linuxWriteWSFrame(w io.Writer, opcode byte, payload []byte) error {
+	header := make([]byte, 0, 10)
+	header = append(header, 0x80|opcode)
+	n := len(payload)
+	if n < 126 {
+		header = append(header, byte(n))
+	} else if n <= 65535 {
+		header = append(header, 126, byte(n>>8), byte(n))
+	} else {
+		var l [8]byte
+		binary.BigEndian.PutUint64(l[:], uint64(n))
+		header = append(header, 127)
+		header = append(header, l[:]...)
+	}
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func linuxReadWSFrame(br *bufio.Reader) (byte, []byte, error) {
+	b1, err := br.ReadByte()
+	if err != nil {
+		return 0, nil, err
+	}
+	b2, err := br.ReadByte()
+	if err != nil {
+		return 0, nil, err
+	}
+	opcode := b1 & 0x0f
+	masked := (b2 & 0x80) != 0
+	length := uint64(b2 & 0x7f)
+	if length == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	} else if length == 127 {
+		var ext [8]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+	if length > 2*1024*1024 {
+		return 0, nil, fmt.Errorf("frame too large")
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(br, mask[:]); err != nil {
+			return 0, nil, err
+		}
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(br, payload); err != nil {
+		return 0, nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+	}
+	return opcode, payload, nil
+}
+
+func (s *linuxRDPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(linuxRDPViewerHTML))
+}
+
+const linuxRDPViewerHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DF-5C P2P 远程桌面 (Linux)</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#0b1120;color:#e2e8f0;font-family:-apple-system,"Microsoft YaHei UI",sans-serif;overflow:hidden}
+  #login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0f172a}
+  .box{width:340px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  h2{margin:0 0 6px;font-size:18px}
+  p{margin:0 0 16px;font-size:13px;color:#94a3b8}
+  input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:14px;outline:none}
+  button{width:100%;margin-top:12px;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;font-size:14px;cursor:pointer}
+  #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
+  #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000}
+  #screen{max-width:100%;max-height:100%;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #bar{position:fixed;top:8px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.82);border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#cbd5e1;display:none;z-index:10}
+  #kbBtn{position:fixed;top:8px;right:10px;width:auto;margin:0;padding:5px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:14px;display:none;z-index:11}
+  #kbInput{position:fixed;opacity:0;width:1px;height:1px;top:-100px;left:-100px}
+</style>
+</head>
+<body>
+<div id="login"><div class="box">
+  <h2>DF-5C P2P 远程桌面</h2>
+  <p>输入 Linux 被控端设置的密码即可直接控制</p>
+  <input id="pwd" type="password" placeholder="被控密码" autofocus>
+  <button id="go">连接桌面</button>
+  <div id="err"></div>
+</div></div>
+<div id="bar">已连接 · 点击/拖拽操作，长按右键</div>
+<button id="kbBtn" type="button">⌨</button>
+<input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off">
+<div id="stage"><img id="screen" tabindex="0" draggable="false" alt=""></div>
+<script>
+const pwdEl=document.getElementById('pwd'),errEl=document.getElementById('err'),img=document.getElementById('screen');
+let ws=null,lastUrl=null;
+async function login(){
+  errEl.textContent='';
+  const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pwdEl.value})});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok||!d.token){errEl.textContent=d.error||'登录失败';return;}
+  document.getElementById('login').style.display='none';
+  document.getElementById('stage').style.display='flex';
+  document.getElementById('bar').style.display='block';
+  document.getElementById('kbBtn').style.display='block';
+  const proto=location.protocol==='https:'?'wss':'ws';
+  ws=new WebSocket(proto+'://'+location.host+'/ws/rdp?token='+encodeURIComponent(d.token));
+  ws.binaryType='blob';
+  ws.onmessage=e=>{const url=URL.createObjectURL(e.data);img.src=url;if(lastUrl)URL.revokeObjectURL(lastUrl);lastUrl=url;};
+  ws.onclose=()=>{document.getElementById('bar').textContent='连接已断开，刷新页面重试';};
+}
+function btnName(b){return b===2?'right':(b===1?'middle':'left');}
+function norm(e){const r=img.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(e.clientX-r.left)/(r.width||1))),y:Math.max(0,Math.min(1,(e.clientY-r.top)/(r.height||1)))};}
+function send(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o));}
+img.addEventListener('contextmenu',e=>e.preventDefault());
+img.addEventListener('mousemove',e=>{const p=norm(e);send({type:'move',x:p.x,y:p.y});});
+img.addEventListener('mousedown',e=>{img.focus();const p=norm(e);send({type:'down',x:p.x,y:p.y,btn:btnName(e.button)});});
+img.addEventListener('mouseup',e=>{const p=norm(e);send({type:'up',x:p.x,y:p.y,btn:btnName(e.button)});});
+img.addEventListener('wheel',e=>{e.preventDefault();send({type:'wheel',delta:e.deltaY<0?120:-120});},{passive:false});
+window.addEventListener('keydown',e=>{if(ws&&ws.readyState===1){e.preventDefault();send({type:'keydown',vk:e.keyCode});}});
+window.addEventListener('keyup',e=>{if(ws&&ws.readyState===1){e.preventDefault();send({type:'keyup',vk:e.keyCode});}});
+const kbBtn=document.getElementById('kbBtn'),kbInput=document.getElementById('kbInput');
+kbBtn.addEventListener('click',()=>kbInput.focus());
+kbInput.addEventListener('input',()=>{const v=kbInput.value;kbInput.value='';for(let i=0;i<v.length;i++){const c=v.toUpperCase().charCodeAt(i);if(c>=32&&c<=126){send({type:'keydown',vk:c});send({type:'keyup',vk:c});}}});
+let tTimer=null,tStart=null,tMoved=false,tLong=false,tDown=false;
+function tPoint(t){const r=img.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(t.clientX-r.left)/(r.width||1))),y:Math.max(0,Math.min(1,(t.clientY-r.top)/(r.height||1)))};}
+img.addEventListener('touchstart',e=>{if(e.touches.length!==1)return;e.preventDefault();const t=e.touches[0],p=tPoint(t);tStart={x:t.clientX,y:t.clientY,p};tMoved=false;tLong=false;tDown=false;send({type:'move',x:p.x,y:p.y});clearTimeout(tTimer);tTimer=setTimeout(()=>{if(!tMoved){tLong=true;send({type:'down',x:p.x,y:p.y,btn:'right'});send({type:'up',x:p.x,y:p.y,btn:'right'});}},550);},{passive:false});
+img.addEventListener('touchmove',e=>{if(e.touches.length!==1||!tStart)return;e.preventDefault();const t=e.touches[0],p=tPoint(t);if(!tMoved&&Math.hypot(t.clientX-tStart.x,t.clientY-tStart.y)>10){tMoved=true;clearTimeout(tTimer);if(!tLong){tDown=true;send({type:'down',x:tStart.p.x,y:tStart.p.y,btn:'left'});}}if(tMoved&&!tLong)send({type:'move',x:p.x,y:p.y});},{passive:false});
+function endTouch(e){clearTimeout(tTimer);if(!tStart)return;const t=(e.changedTouches&&e.changedTouches[0])||null,p=t?tPoint(t):tStart.p;if(!tLong){if(tDown){send({type:'up',x:p.x,y:p.y,btn:'left'});}else if(!tMoved){send({type:'down',x:p.x,y:p.y,btn:'left'});send({type:'up',x:p.x,y:p.y,btn:'left'});}}tStart=null;tMoved=false;tLong=false;tDown=false;}
+img.addEventListener('touchend',e=>{e.preventDefault();endTouch(e);},{passive:false});
+img.addEventListener('touchcancel',endTouch,{passive:false});
+document.getElementById('go').onclick=login;
+pwdEl.addEventListener('keydown',e=>{if(e.key==='Enter')login();});
+</script>
+</body>
+</html>`
