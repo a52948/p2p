@@ -233,7 +233,7 @@ namespace P2PWGAgentGUI
                 Location = new Point(222, 9),
                 Size = new Size(84, 34)
             };
-            btnScanPorts.Click += (s, e) => ScanSelectedPeerPorts();
+            btnScanPorts.Click += (s, e) => ScanSelectedPeerPorts(2);
 
             btnPortCfg = new Button
             {
@@ -476,7 +476,7 @@ namespace P2PWGAgentGUI
                 Size = new Size(190, 24),
                 DropDownStyle = ComboBoxStyle.DropDown
             };
-            cmbExtraPorts.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ScanSelectedPeerPorts(); } };
+            cmbExtraPorts.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ScanSelectedPeerPorts(0); } };
 
             var btnScanInline = new Button
             {
@@ -488,7 +488,7 @@ namespace P2PWGAgentGUI
                 FlatStyle = FlatStyle.Flat
             };
             btnScanInline.FlatAppearance.BorderSize = 0;
-            btnScanInline.Click += (s, e) => ScanSelectedPeerPorts();
+            btnScanInline.Click += (s, e) => ScanSelectedPeerPorts(0);
 
             btnClearExtra = new Button
             {
@@ -608,7 +608,7 @@ namespace P2PWGAgentGUI
             pnlStats = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 148,
+                Height = 164,
                 BackColor = Color.FromArgb(241, 245, 249),
                 Padding = new Padding(10, 6, 10, 4)
             };
@@ -1104,7 +1104,7 @@ namespace P2PWGAgentGUI
             DrawCardBackground(g, cardSpeed.ClientRectangle, "网络速度", 0);
             int w = cardSpeed.ClientSize.Width;
             int h = cardSpeed.ClientSize.Height;
-            var chartRect = new Rectangle(14, 34, Math.Max(40, w - 28), Math.Max(26, h - 80));
+            var chartRect = new Rectangle(14, 42, Math.Max(40, w - 28), Math.Max(28, h - 94));
 
             double maxVal = 1024;
             for (int i = 0; i < txSpeedHist.Count; i++) if (txSpeedHist[i] > maxVal) maxVal = txSpeedHist[i];
@@ -1164,13 +1164,14 @@ namespace P2PWGAgentGUI
             DrawCardBackground(g, cardQuality.ClientRectangle, "网络质量", 1);
             int w = cardQuality.ClientSize.Width;
             int h = cardQuality.ClientSize.Height;
-            int ringSize = 60;
-            var ringRect = new Rectangle(18, 35, ringSize, ringSize);
+            int ringSize = 52;
+            int ringY = 42;
+            var ringRect = new Rectangle(20, ringY, ringSize, ringSize);
             bool active = statRunning && statOnlinePeers > 0 && statRttMs >= 0;
 
-            using (var pGray = new Pen(Color.FromArgb(220, 223, 230), 11f))
-            using (var pGreen = new Pen(Color.FromArgb(103, 194, 58), 11f))
-            using (var pRed = new Pen(Color.FromArgb(245, 108, 108), 11f))
+            using (var pGray = new Pen(Color.FromArgb(220, 223, 230), 9.5f))
+            using (var pGreen = new Pen(Color.FromArgb(103, 194, 58), 9.5f))
+            using (var pRed = new Pen(Color.FromArgb(245, 108, 108), 9.5f))
             {
                 if (!active)
                 {
@@ -1187,18 +1188,19 @@ namespace P2PWGAgentGUI
                 }
             }
 
-            int lx = Math.Max(94, w - 74);
+            int lx = Math.Max(92, w - 74);
+            int cy = ringY + ringSize / 2;
             using (var fLeg = new Font("Microsoft YaHei UI", 8.2F))
             using (var bGray = new SolidBrush(Color.FromArgb(203, 213, 225)))
             using (var bGreen = new SolidBrush(Color.FromArgb(103, 194, 58)))
             using (var bRed = new SolidBrush(Color.FromArgb(245, 108, 108)))
             {
-                g.FillEllipse(bGray, lx, 40, 8, 8);
-                g.DrawString("未连接", fLeg, bGray, lx + 12, 37);
-                g.FillEllipse(bGreen, lx, 58, 8, 8);
-                g.DrawString("延迟", fLeg, bGreen, lx + 12, 55);
-                g.FillEllipse(bRed, lx, 76, 8, 8);
-                g.DrawString("丢包", fLeg, bRed, lx + 12, 73);
+                g.FillEllipse(bGray, lx, cy - 22, 8, 8);
+                g.DrawString("未连接", fLeg, bGray, lx + 12, cy - 25);
+                g.FillEllipse(bGreen, lx, cy - 4, 8, 8);
+                g.DrawString("延迟", fLeg, bGreen, lx + 12, cy - 7);
+                g.FillEllipse(bRed, lx, cy + 14, 8, 8);
+                g.DrawString("丢包", fLeg, bRed, lx + 12, cy + 11);
             }
 
             using (var fVal = new Font("Microsoft YaHei UI", 8.5F))
@@ -1209,7 +1211,7 @@ namespace P2PWGAgentGUI
                 int y1 = h - 42;
                 int y2 = h - 23;
                 string rttStr = active ? (statRttMs.ToString() + " ms") : "-- ms";
-                string lossStr = (statRunning ? statLossPct : 0.0).ToString("0.00", CultureInfo.InvariantCulture) + "%";
+                string lossStr = active ? (statLossPct.ToString("0.00", CultureInfo.InvariantCulture) + "%") : "--";
                 g.DrawString("●", fVal, bGreen, 14, y1);
                 g.DrawString("延迟: " + rttStr, fVal, bText, 27, y1);
                 g.DrawString("▲", fVal, bRed, 14, y2);
@@ -1223,12 +1225,13 @@ namespace P2PWGAgentGUI
             DrawCardBackground(g, cardTraffic.ClientRectangle, "流量统计", 2);
             int w = cardTraffic.ClientSize.Width;
             int h = cardTraffic.ClientSize.Height;
-            int ringSize = 60;
-            var ringRect = new Rectangle(18, 35, ringSize, ringSize);
+            int ringSize = 52;
+            int ringY = 42;
+            var ringRect = new Rectangle(20, ringY, ringSize, ringSize);
             double total = (double)statTxTotal + (double)statRxTotal;
 
-            using (var pUp = new Pen(Color.FromArgb(38, 198, 218), 11f))
-            using (var pDn = new Pen(Color.FromArgb(66, 165, 245), 11f))
+            using (var pUp = new Pen(Color.FromArgb(38, 198, 218), 9.5f))
+            using (var pDn = new Pen(Color.FromArgb(66, 165, 245), 9.5f))
             {
                 if (total <= 0)
                 {
@@ -1255,15 +1258,16 @@ namespace P2PWGAgentGUI
                 }
             }
 
-            int lx = Math.Max(94, w - 74);
+            int lx = Math.Max(92, w - 74);
+            int cy = ringY + ringSize / 2;
             using (var fLeg = new Font("Microsoft YaHei UI", 8.2F))
             using (var bUp = new SolidBrush(Color.FromArgb(38, 198, 218)))
             using (var bDn = new SolidBrush(Color.FromArgb(66, 165, 245)))
             {
-                g.FillEllipse(bUp, lx, 49, 8, 8);
-                g.DrawString("上传", fLeg, bUp, lx + 12, 46);
-                g.FillEllipse(bDn, lx, 67, 8, 8);
-                g.DrawString("下载", fLeg, bDn, lx + 12, 64);
+                g.FillEllipse(bUp, lx, cy - 13, 8, 8);
+                g.DrawString("上传", fLeg, bUp, lx + 12, cy - 16);
+                g.FillEllipse(bDn, lx, cy + 5, 8, 8);
+                g.DrawString("下载", fLeg, bDn, lx + 12, cy + 2);
             }
 
             using (var fVal = new Font("Microsoft YaHei UI", 8.5F))
@@ -1392,7 +1396,8 @@ namespace P2PWGAgentGUI
             catch { }
         }
 
-        private void ScanSelectedPeerPorts()
+        // scanMode: 0 = current input only (inline "检测"), 1 = rules only (right-click "检测应用端口"), 2 = rules + all dropdown history + current input (top "检测端口")
+        private void ScanSelectedPeerPorts(int scanMode = 0)
         {
             if (lvPeers.SelectedItems.Count == 0)
             {
@@ -1404,32 +1409,55 @@ namespace P2PWGAgentGUI
             if (string.IsNullOrEmpty(vip)) return;
 
             var scanSet = new List<int>(CommonPorts);
-            lock (portRules)
+            if (scanMode == 1 || scanMode == 2)
             {
-                foreach (var r in portRules)
+                lock (portRules)
                 {
-                    if (r.Port >= 1 && r.Port <= 65535 && (string.IsNullOrEmpty(r.Scope) || string.Equals(r.Scope, id, StringComparison.OrdinalIgnoreCase)))
+                    foreach (var r in portRules)
                     {
-                        if (!scanSet.Contains(r.Port)) scanSet.Add(r.Port);
+                        bool isPeerScope = !string.IsNullOrEmpty(r.Scope) && string.Equals(r.Scope, id, StringComparison.OrdinalIgnoreCase);
+                        bool match = (scanMode == 1) ? isPeerScope : (string.IsNullOrEmpty(r.Scope) || isPeerScope);
+                        if (r.Port >= 1 && r.Port <= 65535 && match)
+                        {
+                            if (!scanSet.Contains(r.Port)) scanSet.Add(r.Port);
+                        }
                     }
                 }
             }
 
-            // Only include the manual port(s) currently displayed in cmbExtraPorts (NOT the entire history).
-            string extraExpr = cmbExtraPorts != null ? cmbExtraPorts.Text.Trim() : "";
-            var extraPorts = ParsePortExpression(extraExpr);
-            if (extraPorts.Count > 0)
+            if ((scanMode == 0 || scanMode == 2) && cmbExtraPorts != null)
             {
-                RememberPortInput(extraExpr);
-                foreach (int ep in extraPorts)
+                string extraExpr = cmbExtraPorts.Text.Trim();
+                var extraPorts = ParsePortExpression(extraExpr);
+                if (extraPorts.Count > 0)
                 {
-                    if (!scanSet.Contains(ep)) scanSet.Add(ep);
+                    RememberPortInput(extraExpr);
+                    foreach (int ep in extraPorts)
+                    {
+                        if (!scanSet.Contains(ep)) scanSet.Add(ep);
+                    }
+                }
+                if (scanMode == 2)
+                {
+                    foreach (var obj in cmbExtraPorts.Items)
+                    {
+                        string itemExpr = (obj ?? "").ToString().Trim();
+                        foreach (int hp in ParsePortExpression(itemExpr))
+                        {
+                            if (!scanSet.Contains(hp)) scanSet.Add(hp);
+                        }
+                    }
                 }
             }
             scanSet.Sort();
             if (scanSet.Count == 0)
             {
-                MessageBox.Show("当前没有配置端口规则，也未输入要检测的端口。\n请在「检测端口」输入框填写端口（如 22, 3389）或先在「端口规则」中添加。", "未指定端口", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                string msg = scanMode == 1
+                    ? "当前没有为该邻居配置任何专属应用端口。\n请先通过右键「自定义连接 / 添加专属应用...」添加。"
+                    : (scanMode == 0
+                        ? "请在「检测端口」输入框中填写要检测的端口（如 22, 3389 或 8080-8090）。"
+                        : "当前没有配置端口规则，且下拉列表与输入框为空。\n请输入端口或先在「端口规则」中添加。");
+                MessageBox.Show(msg, "未指定端口", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -1490,17 +1518,17 @@ namespace P2PWGAgentGUI
             string vip = item.SubItems[1].Text;
             string portsText = item.SubItems[5].Text;
 
-            var scanItem = new ToolStripMenuItem("检测 " + id + " 端口（规则+当前输入）");
-            scanItem.Click += (s, e) => ScanSelectedPeerPorts();
+            var scanItem = new ToolStripMenuItem("检测 " + id + " 应用端口");
+            scanItem.Click += (s, e) => ScanSelectedPeerPorts(1);
             peerMenu.Items.Add(scanItem);
 
             var relayItem = new ToolStripMenuItem("切换 " + id + " 为中继（秒切并通知对端）");
             relayItem.Click += (s, e) => SendPeerMode(id, "relay");
             var p2pItem = new ToolStripMenuItem("恢复 " + id + " 为 P2P 直连");
             p2pItem.Click += (s, e) => SendPeerMode(id, "p2p");
-            var customItem = new ToolStripMenuItem("自定义连接 / 添加 " + id + " 专属规则...");
+            var customItem = new ToolStripMenuItem("自定义连接 / 添加 " + id + " 专属应用...");
             customItem.Click += (s, e) => OpenCustomConnectDialog(id, vip);
-            var cfgItem = new ToolStripMenuItem("管理 " + id + " 专属规则...");
+            var cfgItem = new ToolStripMenuItem("管理 " + id + " 专属应用...");
             cfgItem.Click += (s, e) => OpenPortRulesDialog(id);
             peerMenu.Items.Add(new ToolStripSeparator());
             peerMenu.Items.Add(customItem);
@@ -1550,7 +1578,7 @@ namespace P2PWGAgentGUI
                     peerMenu.Items.Add(mi);
                 }
 
-                var defMenu = new ToolStripMenuItem("设为双击默认规则");
+                var defMenu = new ToolStripMenuItem("设为双击默认应用");
                 foreach (int port in launchList)
                 {
                     int pCopy = port;
@@ -1563,7 +1591,7 @@ namespace P2PWGAgentGUI
                     sub.Click += (s, e) =>
                     {
                         SetPeerDefaultPort(id, pCopy);
-                        AppendLog("[GUI] 已设置 " + id + " 的双击默认规则: " + pCopy + " (" + GetPortLabel(id, pCopy) + ")");
+                        AppendLog("[GUI] 已设置 " + id + " 的双击默认应用: " + pCopy + " (" + GetPortLabel(id, pCopy) + ")");
                         lblPeers.Text = "已设置 " + id + " 默认连接端口: " + pCopy + "  （双击其他列直接连接）";
                     };
                     defMenu.DropDownItems.Add(sub);
@@ -1571,11 +1599,11 @@ namespace P2PWGAgentGUI
                 if (currentDefPort > 0)
                 {
                     defMenu.DropDownItems.Add(new ToolStripSeparator());
-                    var clrItem = new ToolStripMenuItem("清除默认规则（恢复双击检测端口）");
+                    var clrItem = new ToolStripMenuItem("清除默认应用（恢复双击检测端口）");
                     clrItem.Click += (s, e) =>
                     {
                         SetPeerDefaultPort(id, 0);
-                        AppendLog("[GUI] 已清除 " + id + " 的双击默认规则");
+                        AppendLog("[GUI] 已清除 " + id + " 的双击默认应用");
                     };
                     defMenu.DropDownItems.Add(clrItem);
                 }

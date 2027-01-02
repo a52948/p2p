@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,6 +149,9 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	if cfg.TUNName == "" {
 		cfg.TUNName = defaultTUNName
+	}
+	if runtime.GOOS == "darwin" && !strings.HasPrefix(cfg.TUNName, "utun") {
+		cfg.TUNName = "utun"
 	}
 	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
 	if cfg.Mode != "relay" {

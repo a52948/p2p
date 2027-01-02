@@ -28,6 +28,8 @@ jobs:
           GOOS=linux GOARCH=amd64 go build -o dist/p2p-agent-linux-amd64 ./cmd/agent
           GOOS=linux GOARCH=arm64 go build -o dist/p2p-agent-linux-arm64 ./cmd/agent
           GOOS=windows GOARCH=amd64 go build -o dist/p2p-agent-windows-amd64.exe ./cmd/agent
+          GOOS=darwin GOARCH=amd64 go build -o dist/p2p-agent-darwin-amd64 ./cmd/agent
+          GOOS=darwin GOARCH=arm64 go build -o dist/p2p-agent-darwin-arm64 ./cmd/agent
       - uses: actions/upload-artifact@v4
         with:
           name: p2p-wg-https-binaries
@@ -114,6 +116,8 @@ jobs:
           cp artifacts/p2p-wg-https-binaries/p2p-server-linux-arm64 release-assets/
           cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-amd64 release-assets/
           cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-arm64 release-assets/
+          cp artifacts/p2p-wg-https-binaries/p2p-agent-darwin-amd64 release-assets/
+          cp artifacts/p2p-wg-https-binaries/p2p-agent-darwin-arm64 release-assets/
           cp artifacts/p2p-wg-https-android-apk/app-debug.apk release-assets/p2p-wg-vpn-android.apk
 
           cp artifacts/p2p-wg-https-binaries/p2p-agent-windows-amd64.exe win-bundle/
