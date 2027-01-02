@@ -66,7 +66,7 @@ jobs:
         run: |
           mkdir -p dist
           sed -i 's/^go .*/go 1.20/' go.mod
-          go get golang.zx2c4.com/wireguard@v0.0.20230223
+          go get golang.zx2c4.com/wireguard@v0.0.0-20231211153847-12269c276173
           go mod tidy
           GOOS=windows GOARCH=amd64 go build -o dist/p2p-agent-windows-amd64.exe ./cmd/agent
           GOOS=windows GOARCH=386 go build -o dist/p2p-agent-windows-386.exe ./cmd/agent
