@@ -46,8 +46,11 @@ type AgentConfig struct {
 	UDPBindAddr        string   `json:"udp_bind_addr,omitempty"`
 	STUNServers        []string `json:"stun_servers,omitempty"`
 	InsecureSkipVerify bool     `json:"insecure_skip_verify,omitempty"`
-	Mode               string   `json:"mode,omitempty"` // "p2p" (default) or "relay"
-	Debug              bool     `json:"debug,omitempty"`
+	Mode                  string   `json:"mode,omitempty"` // "p2p" (default) or "relay"
+	Debug                 bool     `json:"debug,omitempty"`
+	RemoteDesktopEnabled  bool     `json:"remote_desktop_enabled,omitempty"`
+	RemoteDesktopPassword string   `json:"remote_desktop_password,omitempty"`
+	RemoteDesktopPort     int      `json:"remote_desktop_port,omitempty"`
 }
 
 type peerState struct {
@@ -307,6 +310,7 @@ func (a *Agent) ensureWireGuardUp(virtualIP, subnet string) error {
 	a.mu.Unlock()
 
 	log.Printf("[TUN] DF-5C P2P tunnel UP on %s (%s/%d, mtu=%d)", realName, virtualIP, prefixLen, defaultMTU)
+	a.maybeStartRemoteDesktop(virtualIP)
 	return nil
 }
 
@@ -324,6 +328,12 @@ func (a *Agent) syncPeers(infos []proto.PeerInfo) {
 		if !ok {
 			ps = &peerState{id: info.ID, mode: "RELAY"}
 			a.peers[info.ID] = ps
+		}
+		if ps.wgPubKey != "" && info.WGPubKey != "" && ps.wgPubKey != info.WGPubKey {
+			if oldHex, err := wgkey.Base64ToHex(ps.wgPubKey); err == nil {
+				fmt.Fprintf(&ipcBuf, "public_key=%s\nremove=true\n", oldHex)
+				log.Printf("[PEER] ~ %s key rotated, removing stale tunnel peer", info.ID)
+			}
 		}
 		ps.wgPubKey = info.WGPubKey
 		ps.virtualIP = info.VirtualIP

@@ -62,6 +62,9 @@ namespace DF5CP2PGUI
         private CheckBox chkInsecure;
         private CheckBox chkDebug;
         private CheckBox chkAutoStart;
+        private CheckBox chkRdpEnabled;
+        private TextBox txtRdpPass;
+        private TextBox txtRdpPort;
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunRegName = "DF-5C P2P";
         private ComboBox cmbMode;
@@ -279,7 +282,7 @@ namespace DF5CP2PGUI
             pnlConfig = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 296,
+                Height = 330,
                 BackColor = Color.FromArgb(248, 250, 252),
                 BorderStyle = BorderStyle.FixedSingle
             };
@@ -370,6 +373,40 @@ namespace DF5CP2PGUI
             pnlConfig.Controls.Add(chkInsecure);
             pnlConfig.Controls.Add(chkDebug);
             pnlConfig.Controls.Add(chkAutoStart);
+            y += rowH;
+
+            chkRdpEnabled = new CheckBox
+            {
+                Text = "允许被控远程桌面（输入密码免同意）",
+                Location = new Point(156, y + 1),
+                Size = new Size(256, 24)
+            };
+            var lblRdpPass = new Label { Text = "被控密码:", Location = new Point(416, y + 4), Size = new Size(64, 20) };
+            txtRdpPass = new TextBox
+            {
+                Location = new Point(480, y + 1),
+                Size = new Size(116, 23),
+                UseSystemPasswordChar = true
+            };
+            var lblRdpPort = new Label { Text = "桌面端口:", Location = new Point(602, y + 4), Size = new Size(62, 20) };
+            txtRdpPort = new TextBox
+            {
+                Location = new Point(664, y + 1),
+                Size = new Size(48, 23),
+                Text = "5980"
+            };
+            chkRdpEnabled.CheckedChanged += (s, e) =>
+            {
+                if (IsAgentRunning())
+                {
+                    AppendLog("[GUI] 被控远程桌面设置已更改，断开并重连 VPN 后生效。");
+                }
+            };
+            pnlConfig.Controls.Add(chkRdpEnabled);
+            pnlConfig.Controls.Add(lblRdpPass);
+            pnlConfig.Controls.Add(txtRdpPass);
+            pnlConfig.Controls.Add(lblRdpPort);
+            pnlConfig.Controls.Add(txtRdpPort);
 
             // 3) Main Split View: Large Neighbor Table (top) + Resizable Logs (bottom)
             splitMain = new SplitContainer
@@ -1514,12 +1551,64 @@ namespace DF5CP2PGUI
             }
         }
 
+        private int GetRemoteDesktopPort()
+        {
+            int p;
+            if (txtRdpPort != null && int.TryParse(txtRdpPort.Text.Trim(), out p) && p >= 1 && p <= 65535)
+                return p;
+            return 5980;
+        }
+
+        private void LaunchBuiltinRemoteDesktop(string id, string vip)
+        {
+            if (string.IsNullOrWhiteSpace(vip))
+            {
+                AppendLog("[WARN] 目标节点 " + id + " 暂无虚拟 IP，无法启动远程桌面。");
+                return;
+            }
+            string url = "http://" + vip.Trim() + ":" + GetRemoteDesktopPort() + "/";
+            AppendLog("[GUI] 正在打开 " + id + " 内置远程桌面: " + url);
+            try
+            {
+                string[] browserCandidates = new[]
+                {
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe")
+                };
+                foreach (var exe in browserCandidates)
+                {
+                    if (File.Exists(exe))
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = exe,
+                            Arguments = "--app=" + url,
+                            UseShellExecute = true
+                        });
+                        return;
+                    }
+                }
+                Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[ERR] 启动内置远程桌面窗口失败: " + ex.Message);
+            }
+        }
+
         private void BuildPeerContextMenu(ListViewItem item)
         {
             peerMenu.Items.Clear();
             string id = item.SubItems[0].Text;
             string vip = item.SubItems[1].Text;
             string portsText = item.SubItems[5].Text;
+
+            var rdpItem = new ToolStripMenuItem("远程桌面（内置免确认）");
+            rdpItem.Click += (s, e) => LaunchBuiltinRemoteDesktop(id, vip);
+            peerMenu.Items.Add(rdpItem);
+            peerMenu.Items.Add(new ToolStripSeparator());
 
             var scanItem = new ToolStripMenuItem("检测 " + id + " 应用端口");
             scanItem.Click += (s, e) => ScanSelectedPeerPorts(1);
@@ -2213,7 +2302,10 @@ namespace DF5CP2PGUI
             sb.AppendLine("  \"insecure_skip_verify\": " + (chkInsecure.Checked ? "true" : "false") + ",");
             string modeVal = (cmbMode.SelectedIndex == 1) ? "relay" : "p2p";
             sb.AppendLine("  \"mode\": \"" + modeVal + "\",");
-            sb.AppendLine("  \"debug\": " + (chkDebug.Checked ? "true" : "false"));
+            sb.AppendLine("  \"debug\": " + (chkDebug.Checked ? "true" : "false") + ",");
+            sb.AppendLine("  \"remote_desktop_enabled\": " + (chkRdpEnabled.Checked ? "true" : "false") + ",");
+            sb.AppendLine("  \"remote_desktop_password\": \"" + EscJson(txtRdpPass.Text) + "\",");
+            sb.AppendLine("  \"remote_desktop_port\": " + GetRemoteDesktopPort());
             sb.AppendLine("}");
             File.WriteAllText(configPath, sb.ToString(), new UTF8Encoding(false));
         }
@@ -2246,6 +2338,10 @@ namespace DF5CP2PGUI
                 string modeVal = ExtractJsonString(json, "mode", "p2p").ToLowerInvariant();
                 cmbMode.SelectedIndex = (modeVal == "relay") ? 1 : 0;
                 chkDebug.Checked = Regex.IsMatch(json, "\"debug\"\\s*:\\s*true");
+                chkRdpEnabled.Checked = Regex.IsMatch(json, "\"remote_desktop_enabled\"\\s*:\\s*true");
+                txtRdpPass.Text = ExtractJsonString(json, "remote_desktop_password", "");
+                var pm = Regex.Match(json, "\"remote_desktop_port\"\\s*:\\s*(\\d+)");
+                txtRdpPort.Text = pm.Success ? pm.Groups[1].Value : "5980";
             }
             catch (Exception ex)
             {

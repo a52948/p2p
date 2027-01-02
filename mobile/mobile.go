@@ -380,6 +380,12 @@ func (e *engine) syncPeers(infos []proto.PeerInfo) {
 			ps = &peerState{id: info.ID, mode: "RELAY"}
 			e.peers[info.ID] = ps
 		}
+		if ps.wgPubKey != "" && info.WGPubKey != "" && ps.wgPubKey != info.WGPubKey {
+			if oldHex, err := wgkey.Base64ToHex(ps.wgPubKey); err == nil {
+				fmt.Fprintf(&ipcBuf, "public_key=%s\nremove=true\n", oldHex)
+				e.logf("[PEER] ~ %s key rotated, removing stale tunnel peer", info.ID)
+			}
+		}
 		ps.wgPubKey = info.WGPubKey
 		ps.virtualIP = info.VirtualIP
 		punchNow := false
