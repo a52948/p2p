@@ -277,6 +277,12 @@ class TrafficCardView @JvmOverloads constructor(
         invalidate()
     }
 
+    fun reset() {
+        txTotal = 0L
+        rxTotal = 0L
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val dp = resources.displayMetrics.density

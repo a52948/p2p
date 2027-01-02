@@ -1,6 +1,6 @@
-# DF-5C P2P
+# 东风浩荡 威震寰宇 DF-5C P2P VPN
 
-跨平台加密 P2P 虚拟组网项目（Go 服务端 + Cloudflare Workers 无服务器版 + Linux / Windows / 安卓客户端）。
+跨平台加密 P2P 虚拟快速组网项目（Go 服务端 + Cloudflare Workers 无服务器版 + Linux / Windows / 安卓客户端）。
 
 ## 核心特性
 
