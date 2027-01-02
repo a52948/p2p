@@ -785,6 +785,9 @@ namespace DF5CP2PGUI
             cardSpeed.Paint += PaintSpeedCard;
             cardQuality.Paint += PaintQualityCard;
             cardTraffic.Paint += PaintTrafficCard;
+            cardSpeed.Resize += (s, e) => cardSpeed.Invalidate();
+            cardQuality.Resize += (s, e) => cardQuality.Invalidate();
+            cardTraffic.Resize += (s, e) => cardTraffic.Invalidate();
             statsGrid.Controls.Add(cardSpeed, 0, 0);
             statsGrid.Controls.Add(cardQuality, 1, 0);
             statsGrid.Controls.Add(cardTraffic, 2, 0);
@@ -1437,9 +1440,10 @@ namespace DF5CP2PGUI
             DrawCardBackground(g, cardQuality.ClientRectangle, "网络质量", 1);
             int w = cardQuality.ClientSize.Width;
             int h = cardQuality.ClientSize.Height;
-            int ringSize = 52;
-            int ringY = 42;
-            var ringRect = new Rectangle(20, ringY, ringSize, ringSize);
+            int ringSize = Math.Max(58, Math.Min(72, h - 82));
+            int ringY = 32 + Math.Max(2, (h - 32 - 48 - ringSize) / 2);
+            int ringX = Math.Max(20, Math.Min(36, (w - 140) / 2));
+            var ringRect = new Rectangle(ringX, ringY, ringSize, ringSize);
             bool active = statRunning && statOnlinePeers > 0 && statRttMs >= 0;
 
             using (var pGray = new Pen(Color.FromArgb(226, 232, 240), 9.0f))
@@ -1457,14 +1461,14 @@ namespace DF5CP2PGUI
                     if (lossSweep > 0) g.DrawArc(pRed, ringRect, -90 + okSweep, lossSweep);
                 }
             }
-            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            using (var fCtr = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Bold))
+            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var fCtr = new Font("Microsoft YaHei UI", ringSize >= 64 ? 8.5F : 7.8F, FontStyle.Bold))
             using (var bCtr = new SolidBrush(active ? Color.FromArgb(15, 23, 42) : Color.FromArgb(148, 163, 184)))
             {
                 g.DrawString(active ? (statRttMs.ToString() + "ms") : "--", fCtr, bCtr, ringRect, sfC);
             }
 
-            int lx = Math.Max(92, w - 74);
+            int lx = ringRect.Right + 20;
             int cy = ringY + ringSize / 2;
             using (var fLeg = new Font("Microsoft YaHei UI", 8.2F))
             using (var bGray = new SolidBrush(Color.FromArgb(203, 213, 225)))
@@ -1501,9 +1505,10 @@ namespace DF5CP2PGUI
             DrawCardBackground(g, cardTraffic.ClientRectangle, "流量统计", 2);
             int w = cardTraffic.ClientSize.Width;
             int h = cardTraffic.ClientSize.Height;
-            int ringSize = 52;
-            int ringY = 42;
-            var ringRect = new Rectangle(20, ringY, ringSize, ringSize);
+            int ringSize = Math.Max(58, Math.Min(72, h - 82));
+            int ringY = 32 + Math.Max(2, (h - 32 - 48 - ringSize) / 2);
+            int ringX = Math.Max(20, Math.Min(36, (w - 140) / 2));
+            var ringRect = new Rectangle(ringX, ringY, ringSize, ringSize);
             double total = (double)statTxTotal + (double)statRxTotal;
 
             using (var pTrack = new Pen(Color.FromArgb(226, 232, 240), 9.0f))
@@ -1530,14 +1535,17 @@ namespace DF5CP2PGUI
                     }
                 }
             }
-            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            using (var fCtr = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Bold))
+            string totalText = total > 0 ? FormatBytes(total).Replace(" ", "") : "0B";
+            float tFontSize = totalText.Length >= 7 ? 6.8F : (totalText.Length >= 5 ? 7.6F : 8.2F);
+            var textRect = new Rectangle(ringRect.X - 4, ringRect.Y, ringRect.Width + 8, ringRect.Height);
+            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var fCtr = new Font("Microsoft YaHei UI", tFontSize, FontStyle.Bold))
             using (var bCtr = new SolidBrush(total > 0 ? Color.FromArgb(15, 23, 42) : Color.FromArgb(148, 163, 184)))
             {
-                g.DrawString(total > 0 ? FormatBytes(total).Replace(" ", "") : "0B", fCtr, bCtr, ringRect, sfC);
+                g.DrawString(totalText, fCtr, bCtr, textRect, sfC);
             }
 
-            int lx = Math.Max(92, w - 74);
+            int lx = ringRect.Right + 20;
             int cy = ringY + ringSize / 2;
             using (var fLeg = new Font("Microsoft YaHei UI", 8.2F))
             using (var bUp = new SolidBrush(Color.FromArgb(38, 198, 218)))
