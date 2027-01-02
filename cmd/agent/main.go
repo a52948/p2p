@@ -1162,7 +1162,14 @@ func main() {
 	modeFlag := flag.String("mode", "", "connection mode: p2p (default) or relay")
 	debugFlag := flag.Bool("debug", false, "enable verbose tunnel handshake and P2P debug logs")
 	noPrompt := flag.Bool("no-prompt", false, "skip interactive systemd autostart prompt on Linux")
+	uninstallFlag := flag.Bool("uninstall", false, "uninstall Linux service, config, and binary")
+	uFlag := flag.Bool("u", false, "shorthand for -uninstall")
 	flag.Parse()
+
+	if *uninstallFlag || *uFlag {
+		uninstallAgent(*cfgPath)
+		return
+	}
 
 	b, err := os.ReadFile(*cfgPath)
 	if err != nil {

@@ -198,6 +198,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=HOME=/root
 WorkingDirectory=%s
 ExecStart=%s
 Restart=always
@@ -223,4 +224,61 @@ WantedBy=multi-user.target
 	fmt.Printf("已安装并启动开机自启服务: %s\n", agentServiceName)
 	fmt.Printf("常用命令: systemctl status %s | journalctl -u %s -f\n", agentServiceName, agentServiceName)
 	return true
+}
+
+// uninstallAgent stops/removes the systemd service, deletes config, and removes the binary itself.
+func uninstallAgent(cfgPath string) {
+	exePath, err := os.Executable()
+	if err == nil {
+		if realExe, rerr := filepath.EvalSymlinks(exePath); rerr == nil {
+			exePath = realExe
+		}
+	}
+	if _, serr := os.Stat(agentServicePath); serr == nil && os.Geteuid() != 0 {
+		fmt.Printf("检测到系统服务 %s，请使用 root 权限执行: sudo %s -u\n", agentServiceName, exePath)
+		return
+	}
+
+	fmt.Println("正在卸载 DF-5C P2P 客户端...")
+	if os.Geteuid() == 0 {
+		_ = exec.Command("systemctl", "disable", "--now", agentServiceName).Run()
+		if err := os.Remove(agentServicePath); err == nil {
+			fmt.Printf("已删除服务文件: %s\n", agentServicePath)
+		} else if !os.IsNotExist(err) {
+			fmt.Printf("删除服务文件失败: %v\n", err)
+		}
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+		_ = exec.Command("systemctl", "reset-failed").Run()
+	}
+
+	removedCfg := map[string]bool{}
+	tryRemove := func(path string) {
+		if path == "" {
+			return
+		}
+		abs := path
+		if a, aerr := filepath.Abs(path); aerr == nil {
+			abs = a
+		}
+		if removedCfg[abs] {
+			return
+		}
+		removedCfg[abs] = true
+		if err := os.Remove(abs); err == nil {
+			fmt.Printf("已删除配置: %s\n", abs)
+		}
+	}
+	tryRemove(cfgPath)
+	if exePath != "" {
+		tryRemove(filepath.Join(filepath.Dir(exePath), "agent.json"))
+	}
+
+	if exePath != "" {
+		if err := os.Remove(exePath); err == nil {
+			fmt.Printf("已删除程序: %s\n", exePath)
+		} else if !os.IsNotExist(err) {
+			fmt.Printf("删除程序失败（可手动删除）: %s (%v)\n", exePath, err)
+		}
+	}
+	fmt.Println("卸载完成。如有临时上传文件，可按需手动清理 /tmp/df5c-downloads 或 /root/Downloads。")
 }

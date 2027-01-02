@@ -376,7 +376,10 @@ const linuxTermViewerHTML = `<!doctype html>
   #acts{display:flex;gap:6px;flex-wrap:wrap}
   #acts button,.quick button{padding:5px 10px;border:1px solid #334155;border-radius:7px;background:#1e293b;color:#e2e8f0;font-size:12px;cursor:pointer}
   #acts button:hover,.quick button:hover{background:#334155}
-  #out{flex:1;margin:0;padding:12px 14px;overflow-y:auto;background:#020617;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Courier New",monospace;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-all;outline:none}
+  #out{flex:1;margin:0;padding:12px 14px;overflow-y:auto;background:#020617;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Courier New",monospace;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-all;outline:none;cursor:text;border:1px solid transparent}
+  #out:focus{border-color:rgba(59,130,246,.35)}
+  #out .cur{display:inline-block;width:7px;height:14px;background:#38bdf8;vertical-align:-2px;margin-left:1px;animation:blink 1s steps(1,end) infinite}
+  @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
   #toast{position:fixed;top:52px;left:50%;transform:translateX(-50%);background:#1e293b;border:1px solid #475569;color:#f8fafc;padding:6px 14px;border-radius:999px;font-size:12px;display:none;z-index:30}
   #composer{display:flex;gap:6px;padding:8px 10px;background:#111827;border-top:1px solid #1f2937;flex-shrink:0;align-items:center;flex-wrap:wrap}
   #cmdIn{flex:1;min-width:180px;padding:8px 11px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;outline:none}
@@ -417,7 +420,7 @@ const linuxTermViewerHTML = `<!doctype html>
       <button type="button" data-k="\x1b[A">↑</button>
       <button type="button" data-k="\x1b[B">↓</button>
     </div>
-    <input id="cmdIn" type="text" placeholder="输入命令后按回车（也可直接在终端区域打字）" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <input id="cmdIn" type="text" placeholder="可选：手机或中文输入法可在此输入回车发送（桌面端直接点上方黑框打字）" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
     <button id="sendBtn" type="button">发送</button>
   </div>
 </div>
@@ -468,6 +471,9 @@ function stripAnsiAndApply(chunk) {
   }
   const out = $('out');
   out.textContent = termText;
+  const cur = document.createElement('span');
+  cur.className = 'cur';
+  out.appendChild(cur);
   out.scrollTop = out.scrollHeight;
 }
 
@@ -486,7 +492,7 @@ function connectWS() {
   ws.onopen = () => {
     $('statusBadge').textContent = '已连接';
     $('statusBadge').className = 'badge';
-    $('cmdIn').focus();
+    $('out').focus();
   };
   ws.onmessage = ev => {
     if (ev.data instanceof ArrayBuffer) {
@@ -532,7 +538,21 @@ async function login() {
 
 $('go').onclick = login;
 $('pwd').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
-$('clrBtn').onclick = () => { termText = ''; $('out').textContent = ''; sendRaw('clear\n'); };
+$('clrBtn').onclick = () => { termText = ''; $('out').textContent = ''; sendRaw('clear\n'); $('out').focus(); };
+$('out').addEventListener('click', () => {
+  const sel = window.getSelection ? String(window.getSelection()) : '';
+  if (!sel) $('out').focus();
+});
+window.addEventListener('paste', e => {
+  if ($('login').style.display !== 'none') return;
+  if (document.activeElement === $('cmdIn')) return;
+  const txt = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+  if (txt) {
+    e.preventDefault();
+    sendRaw(txt);
+    $('out').focus();
+  }
+});
 $('reconnBtn').onclick = connectWS;
 
 function submitCmd() {
@@ -599,7 +619,7 @@ document.querySelectorAll('.quick button').forEach(btn => {
   btn.onclick = () => {
     const raw = btn.getAttribute('data-k').replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\t/g, '\t');
     sendRaw(raw);
-    $('cmdIn').focus();
+    $('out').focus();
   };
 });
 
@@ -623,10 +643,11 @@ $('fileInput').onchange = async () => {
         try {
           const res = JSON.parse(xhr.responseText || '{}');
           if (xhr.status >= 200 && xhr.status < 300) {
-            if (res.split) {
-              showToast('已分卷保存 ' + res.parts + ' 份到 ' + res.dir, 6000);
+            const first = (res.saved && res.saved[0]) || {};
+            if (first.split && first.parts) {
+              showToast('已分卷保存 ' + first.parts.length + ' 份到 ' + (res.dir || ''), 6500);
             } else {
-              showToast('已上传: ' + (res.path || file.name), 4500);
+              showToast('已上传到: ' + (first.path || ((res.dir ? res.dir + '/' : '') + file.name)), 6000);
             }
           } else {
             showToast('上传失败: ' + (res.error || xhr.status), 4500);

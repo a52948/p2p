@@ -28,15 +28,29 @@ type rdpUploadedFile struct {
 }
 
 func rdpUploadDir() (string, error) {
+	tryDir := func(dir string) bool {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return false
+		}
+		f, terr := os.CreateTemp(dir, ".df5c-write-test-*")
+		if terr != nil {
+			return false
+		}
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+		return true
+	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		dir := filepath.Join(home, "Downloads")
-		if err := os.MkdirAll(dir, 0o755); err == nil {
-			if f, terr := os.CreateTemp(dir, ".df5c-write-test-*"); terr == nil {
-				name := f.Name()
-				_ = f.Close()
-				_ = os.Remove(name)
-				return dir, nil
-			}
+		if tryDir(dir) {
+			return dir, nil
+		}
+	}
+	// systemd services often run as root without HOME set
+	if os.Geteuid() == 0 {
+		if tryDir("/root/Downloads") {
+			return "/root/Downloads", nil
 		}
 	}
 	fallback := filepath.Join(os.TempDir(), "df5c-downloads")
