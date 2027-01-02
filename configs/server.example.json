@@ -1,6 +1,0 @@
-{
-  "addr": ":8080",
-  "cert_file": "",
-  "key_file": "",
-  "token": "change-me-shared-auth-token"
-}
