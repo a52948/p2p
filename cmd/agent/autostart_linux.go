@@ -101,19 +101,33 @@ func maybeGuidedSetup(cfgPath string) bool {
 		Mode:               mode,
 	}
 
-	// Auto-detect X11 desktop and offer built-in unattended remote desktop
-	if disp, _ := detectLinuxX11Display(); disp != "" {
-		if promptYesNo(r, fmt.Sprintf("检测到 X11 桌面 (%s)，是否开启内置远程桌面被控?", disp), true) {
-			pwd := promptLine(r, "被控密码（用于远程连接校验）", "", true)
-			portStr := promptLine(r, "远程桌面端口", strconv.Itoa(defaultRDPPort), true)
-			port, err := strconv.Atoi(portStr)
-			if err != nil || port < 1 || port > 65535 {
-				port = defaultRDPPort
-			}
-			cfg.RemoteDesktopEnabled = true
-			cfg.RemoteDesktopPassword = pwd
-			cfg.RemoteDesktopPort = port
+	// Detect desktop environment and let user manually choose desktop or headless Web Terminal mode
+	disp, _ := detectLinuxX11Display()
+	defMode := "2"
+	if disp != "" {
+		fmt.Printf("\n环境检测：检测到图形桌面环境 (X11: %s)\n", disp)
+		defMode = "1"
+	} else {
+		fmt.Println("\n环境检测：未检测到图形桌面环境（无桌面服务器）")
+	}
+	if promptYesNo(r, "是否开启内置远程被控（浏览器访问虚拟 IP:端口）?", true) {
+		fmt.Println("  1) 桌面模式（远程桌面图形画面控制）")
+		fmt.Println("  2) 无桌面模式（Web Terminal 网页终端 + 文件上传）")
+		choice := promptLine(r, "请选择被控模式 (1/2)", defMode, true)
+		rdpMode := "terminal"
+		if choice == "1" {
+			rdpMode = "desktop"
 		}
+		pwd := promptLine(r, "被控密码（用于远程连接校验）", "", true)
+		portStr := promptLine(r, "远程被控端口", strconv.Itoa(defaultRDPPort), true)
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			port = defaultRDPPort
+		}
+		cfg.RemoteDesktopEnabled = true
+		cfg.RemoteDesktopMode = rdpMode
+		cfg.RemoteDesktopPassword = pwd
+		cfg.RemoteDesktopPort = port
 	}
 
 	if dir := filepath.Dir(cfgPath); dir != "" && dir != "." {

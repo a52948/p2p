@@ -51,6 +51,7 @@ type AgentConfig struct {
 	RemoteDesktopEnabled  bool     `json:"remote_desktop_enabled,omitempty"`
 	RemoteDesktopPassword string   `json:"remote_desktop_password,omitempty"`
 	RemoteDesktopPort     int      `json:"remote_desktop_port,omitempty"`
+	RemoteDesktopMode     string   `json:"remote_desktop_mode,omitempty"` // "desktop", "terminal", or "" (auto)
 }
 
 type peerState struct {

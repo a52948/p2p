@@ -89,9 +89,24 @@ func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
 		return
 	}
 
+	port := a.cfg.RemoteDesktopPort
+	if port < 1 || port > 65535 {
+		port = defaultRDPPort
+	}
+
+	rdpMode := strings.ToLower(strings.TrimSpace(a.cfg.RemoteDesktopMode))
+	if rdpMode == "terminal" {
+		a.startLinuxWebTerminal(virtualIP, port, pwd, "configured remote_desktop_mode=terminal")
+		return
+	}
+
 	disp, xauth := detectLinuxX11Display()
 	if disp == "" {
-		log.Printf("[RDP] no X11 desktop detected on Linux; SSH/terminal mode only")
+		if rdpMode == "desktop" {
+			log.Printf("[RDP] configured remote_desktop_mode=desktop but no X11 desktop detected; refusing Web Terminal fallback")
+			return
+		}
+		a.startLinuxWebTerminal(virtualIP, port, pwd, "no X11 desktop detected on Linux")
 		return
 	}
 
@@ -104,7 +119,7 @@ func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
 		captureCmd = "scrot"
 	}
 	if captureCmd == "" {
-		log.Printf("[RDP] X11 desktop detected (%s) but no capture tool found (install ffmpeg, imagemagick, or scrot)", disp)
+		log.Printf("[RDP] X11 desktop detected (%s) but no capture tool found (install ffmpeg, imagemagick, or scrot); refusing Web Terminal fallback", disp)
 		return
 	}
 
@@ -112,11 +127,6 @@ func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
 	hasXdoto := xErr == nil
 	if !hasXdoto {
 		log.Printf("[RDP] warning: xdotool not found; screen viewing works, install xdotool for mouse/keyboard control")
-	}
-
-	port := a.cfg.RemoteDesktopPort
-	if port < 1 || port > 65535 {
-		port = defaultRDPPort
 	}
 	addr := fmt.Sprintf("%s:%d", virtualIP, port)
 	srv := &linuxRDPServer{
