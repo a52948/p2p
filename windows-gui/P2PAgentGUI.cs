@@ -48,6 +48,7 @@ namespace P2PWGAgentGUI
         public string ExePath;  // Empty = use system default handler for Protocol
         public string Args;     // Optional template: {ip}, {port}, {user}, {target}
         public string Scope;    // Empty = global (all peers); otherwise specific node_id
+        public string User;     // Optional account/username (may be empty)
     }
 
     public class MainForm : Form
@@ -133,7 +134,9 @@ namespace P2PWGAgentGUI
             portRulesPath = Path.Combine(appDir, "port-rules.ini");
             defaultRulesPath = Path.Combine(appDir, "default-rules.ini");
             portHistoryPath = Path.Combine(appDir, "port-history.txt");
-            agentExePath = Path.Combine(appDir, "p2p-agent-windows-amd64.exe");
+            string exeAmd64 = Path.Combine(appDir, "p2p-agent-windows-amd64.exe");
+            string exe386 = Path.Combine(appDir, "p2p-agent-windows-386.exe");
+            agentExePath = File.Exists(exeAmd64) ? exeAmd64 : (File.Exists(exe386) ? exe386 : exeAmd64);
 
             InitUI();
             InitTray();
@@ -1702,30 +1705,19 @@ namespace P2PWGAgentGUI
                 : DefaultProtocolForPort(port);
             string exe = (rule != null) ? (rule.ExePath ?? "").Trim() : "";
             string argsTpl = (rule != null) ? (rule.Args ?? "").Trim() : "";
-            LaunchWithProtocol(vip, port, proto, exe, argsTpl);
+            string user = (rule != null) ? (rule.User ?? "").Trim() : "";
+            LaunchWithProtocol(vip, port, proto, exe, argsTpl, user);
         }
 
-        private void LaunchWithProtocol(string vip, int port, string proto, string customExe, string argsTpl)
+        private void LaunchWithProtocol(string vip, int port, string proto, string customExe, string argsTpl, string user = "")
         {
             try
             {
                 proto = (proto ?? "TCP").ToUpperInvariant();
+                user = (user ?? "").Trim();
+                string target = string.IsNullOrEmpty(user) ? vip : (user + "@" + vip);
                 if (!string.IsNullOrEmpty(customExe))
                 {
-                    string user = "";
-                    string target = vip;
-                    if (proto == "SSH" && argsTpl.Contains("{user}"))
-                    {
-                        user = PromptSshUser();
-                        if (user == null) return;
-                        target = string.IsNullOrEmpty(user) ? vip : (user + "@" + vip);
-                    }
-                    else if (proto == "SSH" && string.IsNullOrEmpty(argsTpl))
-                    {
-                        user = PromptSshUser();
-                        if (user == null) return;
-                        target = string.IsNullOrEmpty(user) ? vip : (user + "@" + vip);
-                    }
 
                     string args;
                     if (!string.IsNullOrEmpty(argsTpl))
@@ -1761,12 +1753,9 @@ namespace P2PWGAgentGUI
                         AppendLog("[GUI] 已拉起远程桌面: " + vip + ":" + port);
                         break;
                     case "SSH":
-                        string sshUser = PromptSshUser();
-                        if (sshUser == null) return;
-                        string sshTarget = string.IsNullOrEmpty(sshUser) ? vip : (sshUser + "@" + vip);
-                        string cmdArgs = port == 22 ? ("/k ssh " + sshTarget) : ("/k ssh -p " + port + " " + sshTarget);
+                        string cmdArgs = port == 22 ? ("/k ssh " + target) : ("/k ssh -p " + port + " " + target);
                         Process.Start(new ProcessStartInfo("cmd.exe", cmdArgs) { UseShellExecute = true });
-                        AppendLog("[GUI] 已拉起 cmd 执行: ssh " + (port == 22 ? "" : ("-p " + port + " ")) + sshTarget);
+                        AppendLog("[GUI] 已拉起 cmd 执行: ssh " + (port == 22 ? "" : ("-p " + port + " ")) + target);
                         break;
                     case "SMB":
                         Process.Start(new ProcessStartInfo(@"\\" + vip + @"\") { UseShellExecute = true });
@@ -1882,7 +1871,8 @@ namespace P2PWGAgentGUI
                         Protocol = parts[1].Trim().ToUpperInvariant(),
                         ExePath = parts.Length > 2 ? parts[2].Trim() : "",
                         Args = parts.Length > 3 ? parts[3].Trim() : "",
-                        Scope = parts.Length > 4 ? parts[4].Trim() : ""
+                        Scope = parts.Length > 4 ? parts[4].Trim() : "",
+                        User = parts.Length > 5 ? parts[5].Trim() : ""
                     };
                     lock (portRules) { portRules.Add(rule); }
                 }
@@ -1897,12 +1887,12 @@ namespace P2PWGAgentGUI
         {
             try
             {
-                var lines = new List<string> { "# port|protocol|exe_path|args_template|scope(empty=global, or node_id)" };
+                var lines = new List<string> { "# port|protocol|exe_path|args_template|scope(empty=global, or node_id)|user(optional)" };
                 lock (portRules)
                 {
                     foreach (var r in portRules)
                     {
-                        lines.Add(r.Port + "|" + r.Protocol + "|" + (r.ExePath ?? "").Replace("|", "") + "|" + (r.Args ?? "").Replace("|", "") + "|" + (r.Scope ?? "").Replace("|", ""));
+                        lines.Add(r.Port + "|" + r.Protocol + "|" + (r.ExePath ?? "").Replace("|", "") + "|" + (r.Args ?? "").Replace("|", "") + "|" + (r.Scope ?? "").Replace("|", "") + "|" + (r.User ?? "").Replace("|", ""));
                     }
                 }
                 File.WriteAllLines(portRulesPath, lines.ToArray(), new UTF8Encoding(false));
@@ -1918,7 +1908,7 @@ namespace P2PWGAgentGUI
             using (var dlg = new Form())
             {
                 dlg.Text = "自定义连接 / 专属规则 - " + peerId + " (" + vip + ")";
-                dlg.Size = new Size(440, 255);
+                dlg.Size = new Size(440, 285);
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
@@ -1942,14 +1932,17 @@ namespace P2PWGAgentGUI
                     }
                 };
 
-                var lblArgs = new Label { Text = "参数模板:", Left = 16, Top = 94, Width = 80 };
-                var txtArgs = new TextBox { Left = 104, Top = 91, Width = 304 };
-                var lblTip = new Label { Text = "留空主程序则使用系统默认协议；参数占位符: {ip} {port} {user} {target}", Left = 16, Top = 122, Width = 395, ForeColor = Color.FromArgb(90, 100, 115) };
-                var chkSave = new CheckBox { Text = "保存为仅 " + peerId + " 生效的专属规则（不影响其他邻居）", Left = 16, Top = 146, Width = 390, Checked = true };
+                var lblUser = new Label { Text = "帐号(选填):", Left = 16, Top = 94, Width = 80 };
+                var txtUser = new TextBox { Left = 104, Top = 91, Width = 140 };
+                var lblUserTip = new Label { Text = "可留空，拉起时不再弹窗询问", Left = 252, Top = 94, Width = 160, ForeColor = Color.FromArgb(100, 116, 139) };
+                var lblArgs = new Label { Text = "参数模板:", Left = 16, Top = 128, Width = 80 };
+                var txtArgs = new TextBox { Left = 104, Top = 125, Width = 304 };
+                var lblTip = new Label { Text = "留空主程序则使用系统默认协议；占位符: {ip} {port} {user} {target}", Left = 16, Top = 154, Width = 395, ForeColor = Color.FromArgb(90, 100, 115) };
+                var chkSave = new CheckBox { Text = "保存为仅 " + peerId + " 生效的专属应用（不影响其他邻居）", Left = 16, Top = 178, Width = 390, Checked = true };
 
-                var btnOk = new Button { Text = "立即连接", Left = 228, Top = 178, Width = 88, Height = 30, DialogResult = DialogResult.OK };
-                var btnCancel = new Button { Text = "取消", Left = 324, Top = 178, Width = 84, Height = 30, DialogResult = DialogResult.Cancel };
-                dlg.Controls.AddRange(new Control[] { lblP, txtP, lblProto, cmbProto, lblExe, txtExe, btnBrowse, lblArgs, txtArgs, lblTip, chkSave, btnOk, btnCancel });
+                var btnOk = new Button { Text = "立即连接", Left = 228, Top = 210, Width = 88, Height = 30, DialogResult = DialogResult.OK };
+                var btnCancel = new Button { Text = "取消", Left = 324, Top = 210, Width = 84, Height = 30, DialogResult = DialogResult.Cancel };
+                dlg.Controls.AddRange(new Control[] { lblP, txtP, lblProto, cmbProto, lblExe, txtExe, btnBrowse, lblUser, txtUser, lblUserTip, lblArgs, txtArgs, lblTip, chkSave, btnOk, btnCancel });
                 dlg.AcceptButton = btnOk;
                 dlg.CancelButton = btnCancel;
 
@@ -1963,17 +1956,18 @@ namespace P2PWGAgentGUI
                 string proto = cmbProto.SelectedItem.ToString();
                 string exe = txtExe.Text.Trim();
                 string args = txtArgs.Text.Trim();
+                string user = txtUser.Text.Trim();
 
                 if (chkSave.Checked)
                 {
                     lock (portRules)
                     {
                         portRules.RemoveAll(r => r.Port == port && string.Equals(r.Scope ?? "", peerId ?? "", StringComparison.OrdinalIgnoreCase));
-                        portRules.Add(new PortRule { Port = port, Protocol = proto, ExePath = exe, Args = args, Scope = peerId ?? "" });
+                        portRules.Add(new PortRule { Port = port, Protocol = proto, ExePath = exe, Args = args, Scope = peerId ?? "", User = user });
                     }
                     SavePortRules();
                 }
-                LaunchWithProtocol(vip, port, proto, exe, args);
+                LaunchWithProtocol(vip, port, proto, exe, args, user);
             }
         }
 
@@ -1997,11 +1991,12 @@ namespace P2PWGAgentGUI
                     Left = 14, Top = 14, Width = 616, Height = 195,
                     View = View.Details, FullRowSelect = true, GridLines = true
                 };
-                lv.Columns.Add("范围", 86);
-                lv.Columns.Add("端口", 56);
-                lv.Columns.Add("协议", 66);
-                lv.Columns.Add("自定义主程序（留空用系统默认）", 240);
-                lv.Columns.Add("参数模板", 150);
+                lv.Columns.Add("范围", 78);
+                lv.Columns.Add("端口", 52);
+                lv.Columns.Add("协议", 58);
+                lv.Columns.Add("帐号", 74);
+                lv.Columns.Add("自定义主程序（留空用系统默认）", 210);
+                lv.Columns.Add("参数模板", 130);
 
                 Action reload = () =>
                 {
@@ -2019,6 +2014,7 @@ namespace P2PWGAgentGUI
                                 string.IsNullOrEmpty(r.Scope) ? "全局" : r.Scope,
                                 r.Port.ToString(),
                                 r.Protocol,
+                                r.User ?? "",
                                 string.IsNullOrEmpty(r.ExePath) ? "(系统默认)" : r.ExePath,
                                 r.Args ?? ""
                             }));
@@ -2045,12 +2041,14 @@ namespace P2PWGAgentGUI
                     }
                 };
 
-                var lblArgs = new Label { Text = "参数模板(选填，可用 {ip} {port} {user} {target}):", Left = 14, Top = 260, Width = 310 };
-                var txtArgs = new TextBox { Left = 326, Top = 257, Width = 284 };
+                var lblUser = new Label { Text = "帐号(选填):", Left = 14, Top = 260, Width = 72 };
+                var txtUser = new TextBox { Left = 88, Top = 257, Width = 104 };
+                var lblArgs = new Label { Text = "参数模板(选填 {ip} {port} {user} {target}):", Left = 204, Top = 260, Width = 240 };
+                var txtArgs = new TextBox { Left = 446, Top = 257, Width = 164 };
 
                 var lblNote = new Label
                 {
-                    Text = "说明：添加的端口会在「检测选中端口」时自动一并探测；主程序留空则调用系统默认协议/程序。",
+                    Text = "说明：帐号可留空，双击拉起程序时不再弹窗询问；主程序留空则调用系统默认协议/程序。",
                     Left = 14, Top = 290, Width = 596, ForeColor = Color.FromArgb(90, 100, 115)
                 };
 
@@ -2060,8 +2058,9 @@ namespace P2PWGAgentGUI
                     var item = lv.SelectedItems[0];
                     txtP.Text = item.SubItems[1].Text;
                     cmbProto.SelectedItem = item.SubItems[2].Text;
-                    txtExe.Text = item.SubItems[3].Text == "(系统默认)" ? "" : item.SubItems[3].Text;
-                    txtArgs.Text = item.SubItems[4].Text;
+                    txtUser.Text = item.SubItems[3].Text;
+                    txtExe.Text = item.SubItems[4].Text == "(系统默认)" ? "" : item.SubItems[4].Text;
+                    txtArgs.Text = item.SubItems[5].Text;
                 };
 
                 var btnAdd = new Button { Text = "添加/更新规则", Left = 14, Top = 322, Width = 120, Height = 32 };
@@ -2082,7 +2081,8 @@ namespace P2PWGAgentGUI
                             Protocol = cmbProto.SelectedItem.ToString(),
                             ExePath = txtExe.Text.Trim(),
                             Args = txtArgs.Text.Trim(),
-                            Scope = scope
+                            Scope = scope,
+                            User = txtUser.Text.Trim()
                         });
                     }
                     SavePortRules();
@@ -2103,7 +2103,7 @@ namespace P2PWGAgentGUI
                 };
 
                 var btnClose = new Button { Text = "关闭", Left = 520, Top = 322, Width = 90, Height = 32, DialogResult = DialogResult.OK };
-                dlg.Controls.AddRange(new Control[] { lv, lblP, txtP, lblProto, cmbProto, lblExe, txtExe, btnBrowse, lblArgs, txtArgs, lblNote, btnAdd, btnDel, btnClose });
+                dlg.Controls.AddRange(new Control[] { lv, lblP, txtP, lblProto, cmbProto, lblExe, txtExe, btnBrowse, lblUser, txtUser, lblArgs, txtArgs, lblNote, btnAdd, btnDel, btnClose });
                 dlg.ShowDialog(this);
             }
         }

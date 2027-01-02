@@ -19,7 +19,8 @@
   - 两端**配置区均支持折叠**（已配置过时启动与连接后自动收起），把主要空间留给实时邻居列表；顶部均提供 **「关于」** 弹窗（含项目简介与仓库地址）。
   - Windows 顶部右上角常驻显示 `● 状态：运行中` / `● 状态：未连接`，底部运行日志栏支持 **刷新 (`↻`)、清空、折叠/展开 (`▾`/`▴`)**。
   - **邻居双击交互（Windows）**：双击 **IP 列**（虚拟 IP / 公网或直连 IP / 局域网 IP）复制地址；右键邻居可设置 **「设为双击默认规则」**（持久化到 `default-rules.ini`），之后双击其他列直接拉起对应主程序连接（未设置默认规则时回退为端口检测）。
-  - **已移除内置默认端口扫描与主动端口上报**：两端只在手动输入端口时检测（支持 `2222, 3306-3308` 写法、历史记忆下拉、`清除`、`清空记忆` 与行内「检测」按钮；仅检测输入框当前显示的内容）。
+  - **三个端口检测入口分工明确（均自动去重）**：行内蓝色「检测」/回车仅测**当前输入框**；右键邻居「检测 `<节点>` 应用端口」仅测**该邻居专属应用端口**（不含全局）；顶部「检测端口」测**全局规则 + 该邻居专属规则 + 下拉列表全部历史 + 当前输入框**。
+  - **添加/管理规则支持选填帐号**：右键菜单中「规则」已统一改名为「应用」；添加或编辑规则时可填帐号（也可留空），双击或点击连接时直接拉起对应主程序，不再弹窗询问帐号。
   - **Windows 端口规则支持全局 / 单邻居专属隔离**：顶部「端口规则」对所有客户端生效；右键邻居添加的专属规则仅对该邻居生效（同端口专属优先）。无论是否检测到在线，均可直接点击拉起对应程序；未指定自定义 SSH 主程序时直接通过 `cmd.exe /k ssh` 连接。
 - **离线邻居自动清理**：Go 客户端（`cmd/agent/main.go`、`mobile/mobile.go`）在 `syncPeers()` 中自动移除已下线节点；Cloudflare Workers 版记录信令 `lastSeen` 并在 90 秒无心跳时自动清理残留连接。
 - **开机自启与节点名冲突保护**：
@@ -60,7 +61,7 @@ p2p-wg-https/
 ├── android/                         # Android 工程（Kotlin + 独立 VpnService + 原生三卡片）
 │   └── app/src/main/java/com/p2pwg/app/StatsCardView.kt
 ├── windows-gui/
-│   ├── P2PAgentGUI.cs               # Windows 原生 WinForms 托盘客户端
+│   ├── P2PAgentGUI.cs               # Windows 原生 WinForms 托盘客户端（自动识别 64/32 位内核）
 │   └── app.ico                      # 多尺寸导弹图标
 └── configs/
     ├── server.example.json
@@ -74,7 +75,8 @@ p2p-wg-https/
 - `p2p-server-linux-amd64` / `p2p-server-linux-arm64`（服务端）
 - `p2p-agent-linux-amd64` / `p2p-agent-linux-arm64`（Linux 客户端）
 - `p2p-agent-darwin-amd64` / `p2p-agent-darwin-arm64`（macOS 命令行客户端，分别对应 Intel / Apple Silicon）
-- `p2p-wg-vpn-windows-amd64.zip`（含 `p2p-agent-gui.exe`、`p2p-agent-windows-amd64.exe`、`wintun.dll`）
+- `p2p-wg-vpn-windows-amd64.zip` / `p2p-wg-vpn-windows-x86.zip`（Windows 10/11 64 位 / 32 位版）
+- `p2p-wg-vpn-windows7-amd64.zip` / `p2p-wg-vpn-windows7-x86.zip`（Windows 7 SP1 64 位 / 32 位兼容版：Go 1.20 编译内核 + `p2p-agent-gui.exe` + 对应位数 `wintun.dll`）
 - `p2p-wg-vpn-android.apk`（安卓客户端）
 
 ## Go 服务端运行与 Nginx 反代
@@ -116,6 +118,24 @@ server {
 
 访问 `https://vpn.example.com/admin`，使用 `admin_user` / `admin_pass` 登录管理后台。
 
+
+
+## Windows 7 SP1 兼容版使用说明
+
+主线版内核使用 Go 1.26 编译，仅支持 Windows 10 / 11（及 Win8/8.1）。**Windows 7 SP1 请按系统位数下载 Release 中的 `p2p-wg-vpn-windows7-amd64.zip`（64 位）或 `p2p-wg-vpn-windows7-x86.zip`（32 位）**（独立使用 Go 1.20 编译内核）。
+
+使用前请**按顺序**安装以下微软官方前置补丁与运行库（缺一不可，安装补丁后建议重启一次电脑）：
+
+1. **KB4490628（服务堆栈更新 SSU — 补丁安装器前置升级）**
+   - 64 位（约 9.1 MB）：[KB4490628 (x64)](https://www.catalog.update.microsoft.com/Search.aspx?q=KB4490628+x64)
+   - 32 位（约 4.0 MB）：[KB4490628 (x86)](https://www.catalog.update.microsoft.com/Search.aspx?q=KB4490628%20x86)
+2. **KB4474419（SHA-2 代码签名支持 — 加载 `wintun.dll` 驱动必需）**
+   - 64 位（约 53.3 MB）：[KB4474419 (x64)](https://www.catalog.update.microsoft.com/Search.aspx?q=kb4474419+x64)
+   - 32 位（约 34.3 MB）：[KB4474419 (x86)](https://www.catalog.update.microsoft.com/Search.aspx?q=KB4474419+x86)
+3. **.NET Framework 4.8（支持 Win7 SP1，界面运行库）** — 打开 `p2p-agent-gui.exe` 必需
+   - [Microsoft .NET Framework 4.8 官方下载页（含离线安装包，通用 x64/x86）](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net48)
+
+> 提示：Win7 系统未内置 `ssh.exe`，如需连接 SSH，请在「端口规则」或右键「自定义连接 / 添加专属应用」中指定 PuTTY / Xshell 等 SSH 客户端主程序。
 
 ## macOS 命令行客户端快速运行
 

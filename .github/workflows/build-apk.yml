@@ -28,6 +28,7 @@ jobs:
           GOOS=linux GOARCH=amd64 go build -o dist/p2p-agent-linux-amd64 ./cmd/agent
           GOOS=linux GOARCH=arm64 go build -o dist/p2p-agent-linux-arm64 ./cmd/agent
           GOOS=windows GOARCH=amd64 go build -o dist/p2p-agent-windows-amd64.exe ./cmd/agent
+          GOOS=windows GOARCH=386 go build -o dist/p2p-agent-windows-386.exe ./cmd/agent
           GOOS=darwin GOARCH=amd64 go build -o dist/p2p-agent-darwin-amd64 ./cmd/agent
           GOOS=darwin GOARCH=arm64 go build -o dist/p2p-agent-darwin-arm64 ./cmd/agent
       - uses: actions/upload-artifact@v4
@@ -48,9 +49,30 @@ jobs:
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
           Expand-Archive -Path wintun.zip -DestinationPath wintun_tmp -Force
           Copy-Item "wintun_tmp\wintun\bin\amd64\wintun.dll" "dist\wintun.dll"
+          Copy-Item "wintun_tmp\wintun\bin\x86\wintun.dll" "dist\wintun-x86.dll"
       - uses: actions/upload-artifact@v4
         with:
           name: p2p-wg-https-windows-gui
+          path: dist/
+
+  build-windows7-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.20'
+      - name: Build Windows 7 compatible agent (Go 1.20)
+        run: |
+          mkdir -p dist
+          sed -i 's/^go .*/go 1.20/' go.mod
+          go get golang.zx2c4.com/wireguard@v0.0.20230223
+          go mod tidy
+          GOOS=windows GOARCH=amd64 go build -o dist/p2p-agent-windows-amd64.exe ./cmd/agent
+          GOOS=windows GOARCH=386 go build -o dist/p2p-agent-windows-386.exe ./cmd/agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p2p-wg-https-win7-agent
           path: dist/
 
   build-android-apk:
@@ -102,7 +124,7 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
   release:
-    needs: [ build-go-binaries, build-windows-gui, build-android-apk ]
+    needs: [ build-go-binaries, build-windows-gui, build-windows7-agent, build-android-apk ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -111,7 +133,7 @@ jobs:
 
       - name: Prepare release assets
         run: |
-          mkdir -p release-assets win-bundle
+          mkdir -p release-assets win-bundle win-x86-bundle win7-bundle win7-x86-bundle
           cp artifacts/p2p-wg-https-binaries/p2p-server-linux-amd64 release-assets/
           cp artifacts/p2p-wg-https-binaries/p2p-server-linux-arm64 release-assets/
           cp artifacts/p2p-wg-https-binaries/p2p-agent-linux-amd64 release-assets/
@@ -124,6 +146,21 @@ jobs:
           cp artifacts/p2p-wg-https-windows-gui/p2p-agent-gui.exe win-bundle/
           cp artifacts/p2p-wg-https-windows-gui/wintun.dll win-bundle/
           (cd win-bundle && zip -r ../release-assets/p2p-wg-vpn-windows-amd64.zip .)
+
+          cp artifacts/p2p-wg-https-binaries/p2p-agent-windows-386.exe win-x86-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/p2p-agent-gui.exe win-x86-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/wintun-x86.dll win-x86-bundle/wintun.dll
+          (cd win-x86-bundle && zip -r ../release-assets/p2p-wg-vpn-windows-x86.zip .)
+
+          cp artifacts/p2p-wg-https-win7-agent/p2p-agent-windows-amd64.exe win7-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/p2p-agent-gui.exe win7-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/wintun.dll win7-bundle/
+          (cd win7-bundle && zip -r ../release-assets/p2p-wg-vpn-windows7-amd64.zip .)
+
+          cp artifacts/p2p-wg-https-win7-agent/p2p-agent-windows-386.exe win7-x86-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/p2p-agent-gui.exe win7-x86-bundle/
+          cp artifacts/p2p-wg-https-windows-gui/wintun-x86.dll win7-x86-bundle/wintun.dll
+          (cd win7-x86-bundle && zip -r ../release-assets/p2p-wg-vpn-windows7-x86.zip .)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
