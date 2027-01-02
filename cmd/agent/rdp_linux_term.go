@@ -381,6 +381,7 @@ const linuxTermViewerHTML = `<!doctype html>
   #out .cur{display:inline-block;width:7px;height:14px;background:#38bdf8;vertical-align:-2px;margin-left:1px;animation:blink 1s steps(1,end) infinite}
   @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
   #toast{position:fixed;top:52px;left:50%;transform:translateX(-50%);background:#1e293b;border:1px solid #475569;color:#f8fafc;padding:6px 14px;border-radius:999px;font-size:12px;display:none;z-index:30}
+  #dropOverlay{position:fixed;inset:12px;display:none;align-items:center;justify-content:center;background:rgba(15,23,42,.82);border:2px dashed #38bdf8;border-radius:14px;color:#e0f2fe;font-size:18px;font-weight:600;z-index:40;pointer-events:none;backdrop-filter:blur(2px)}
   #composer{display:flex;gap:6px;padding:8px 10px;background:#111827;border-top:1px solid #1f2937;flex-shrink:0;align-items:center;flex-wrap:wrap}
   #cmdIn{flex:1;min-width:180px;padding:8px 11px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;outline:none}
   #cmdIn:focus{border-color:#3b82f6}
@@ -425,6 +426,7 @@ const linuxTermViewerHTML = `<!doctype html>
   </div>
 </div>
 <input id="fileInput" type="file" multiple style="display:none">
+<div id="dropOverlay">松开鼠标上传文件到被控端下载目录</div>
 <div id="toast"></div>
 
 <script>
@@ -623,10 +625,7 @@ document.querySelectorAll('.quick button').forEach(btn => {
   };
 });
 
-$('upBtn').onclick = () => $('fileInput').click();
-$('fileInput').onchange = async () => {
-  const files = Array.from($('fileInput').files || []);
-  $('fileInput').value = '';
+async function uploadFiles(files) {
   for (const file of files) {
     await new Promise(resolve => {
       const fd = new FormData();
@@ -661,7 +660,43 @@ $('fileInput').onchange = async () => {
       xhr.send(fd);
     });
   }
+}
+
+$('upBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = () => {
+  const files = Array.from($('fileInput').files || []);
+  $('fileInput').value = '';
+  if (files.length) uploadFiles(files);
 };
+
+let dragDepth = 0;
+function hasDraggedFiles(e) {
+  return e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files');
+}
+window.addEventListener('dragenter', e => {
+  if ($('login').style.display !== 'none' || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  $('dropOverlay').style.display = 'flex';
+});
+window.addEventListener('dragover', e => {
+  if ($('login').style.display !== 'none' || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+});
+window.addEventListener('dragleave', e => {
+  if ($('login').style.display !== 'none' || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) $('dropOverlay').style.display = 'none';
+});
+window.addEventListener('drop', e => {
+  if ($('login').style.display !== 'none' || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $('dropOverlay').style.display = 'none';
+  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+  if (files.length) uploadFiles(files);
+});
 </script>
 </body>
 </html>`

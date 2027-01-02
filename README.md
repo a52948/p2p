@@ -18,7 +18,7 @@
 - **Windows 同仓库双版本**：
   - **完整版**：打洞/中继、端口检测、端口规则、应用连接、双击默认应用、内置免确认远程桌面。
   - **清爽版（`LITE`）**：仅保留打洞/中继、端口检测、双击复制 IP、高清图表与日志一键复制。
-- **内置免确认远程桌面（Windows / Linux X11 自动检测）**：被控端仅绑定虚拟 IP `:5980`（密码校验+防爆破）；Linux 自动检测桌面环境，无桌面时保持 SSH 模式；Windows 右键邻居可直接选择 **远程桌面** 或 **SSH 终端连接**。
+- **内置免确认远程桌面 / Web 终端（Windows / Linux / macOS）**：被控端仅绑定虚拟 IP `:5980`（密码校验+防爆破）；Linux 安装时可手动选择 **桌面模式** 或 **无桌面模式（Web Terminal）**；所有远程网页均支持**直接拖拽文件上传**（含进度与 FAT32 大文件自动分卷）；Windows 右键邻居仅在检测到 `22` 端口或配过专属 SSH 规则时显示 **SSH 终端连接**。
 
 ## 发布包一览（Releases）
 
@@ -31,7 +31,7 @@
 | Windows 7 SP1 完整版 | `df5c-p2p-windows7-amd64.zip` / `df5c-p2p-windows7-x86.zip` | Go 1.20 内核（需前置补丁） |
 | Windows 7 SP1 清爽版 | `df5c-p2p-windows7-lite-amd64.zip` / `df5c-p2p-windows7-lite-x86.zip` | Go 1.20 内核（需前置补丁） |
 | 安卓客户端 | `df5c-p2p-android.apk` | 控制端 + 实时三卡片 |
-| Linux 服务端 / 客户端 | `p2p-server-linux-*` / `p2p-agent-linux-*` | `amd64` / `arm64` |
+| Linux 服务端 / 客户端 | `p2p-server-linux-*` / `p2p-agent-linux-*` | `amd64` / `arm64`（支持 `-u` 一键卸载） |
 | macOS 命令行客户端 | `p2p-agent-darwin-arm64` / `p2p-agent-darwin-amd64` | Apple Silicon / Intel |
 
 ## 使用说明文档

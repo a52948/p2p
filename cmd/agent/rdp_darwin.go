@@ -549,6 +549,7 @@ const darwinRDPViewerHTML = `<!doctype html>
   #pasteActs{display:flex;gap:8px;margin-top:10px}
   #pasteActs button{margin:0}
   #pasteCancel{background:#334155}
+  #dropOverlay{position:fixed;inset:12px;display:none;align-items:center;justify-content:center;background:rgba(15,23,42,.82);border:2px dashed #38bdf8;border-radius:14px;color:#e0f2fe;font-size:18px;font-weight:600;z-index:40;pointer-events:none;backdrop-filter:blur(2px)}
 </style>
 </head>
 <body>
@@ -573,6 +574,7 @@ const darwinRDPViewerHTML = `<!doctype html>
 </div>
 <input id="fileInput" type="file" multiple style="display:none">
 <input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off">
+<div id="dropOverlay">松开鼠标上传文件到被控端下载目录</div>
 <div id="stage"><img id="screen" tabindex="0" draggable="false" alt=""></div>
 <div id="pasteModal">
   <div id="pasteBox">
@@ -807,9 +809,7 @@ function startWS(token) {
   };
 }
 
-upBtn.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
-fileInput.addEventListener('change', () => {
-  const files = fileInput.files;
+function uploadRDPFiles(files) {
   if (!files || !files.length) return;
   if (!sessionToken) { showBar('请先登录后再上传', true); return; }
   const fd = new FormData();
@@ -840,6 +840,38 @@ fileInput.addEventListener('change', () => {
   xhr.onerror = () => showBar('上传失败：网络异常或连接已断开', true);
   showBar('正在准备上传...', false);
   xhr.send(fd);
+}
+upBtn.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
+fileInput.addEventListener('change', () => {
+  if (fileInput.files && fileInput.files.length) uploadRDPFiles(fileInput.files);
+});
+const dropOverlay = document.getElementById('dropOverlay');
+let dragDepth = 0;
+function hasDraggedFiles(e) {
+  return e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files');
+}
+window.addEventListener('dragenter', e => {
+  if (!sessionToken || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  dropOverlay.style.display = 'flex';
+});
+window.addEventListener('dragover', e => {
+  if (!sessionToken || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+});
+window.addEventListener('dragleave', e => {
+  if (!sessionToken || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.style.display = 'none';
+});
+window.addEventListener('drop', e => {
+  if (!sessionToken || !hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.style.display = 'none';
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uploadRDPFiles(e.dataTransfer.files);
 });
 zoomBtn.addEventListener('click', toggleZoom);
 rotBtn.addEventListener('click', toggleRotate);
