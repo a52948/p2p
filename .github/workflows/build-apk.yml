@@ -46,6 +46,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           & $csc /nologo /target:winexe /utf8output /win32icon:windows-gui\app.ico /out:dist\p2p-agent-gui.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll windows-gui\P2PAgentGUI.cs
+          & $csc /nologo /target:winexe /utf8output /define:LITE /win32icon:windows-gui\app.ico /out:dist\p2p-agent-gui-lite.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll windows-gui\P2PAgentGUI.cs
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
           Expand-Archive -Path wintun.zip -DestinationPath wintun_tmp -Force
           Copy-Item "wintun_tmp\wintun\bin\amd64\wintun.dll" "dist\wintun.dll"
@@ -133,7 +134,7 @@ jobs:
 
       - name: Prepare release assets
         run: |
-          mkdir -p release-assets win-bundle win-x86-bundle win7-bundle win7-x86-bundle
+          mkdir -p release-assets win-bundle win-x86-bundle win7-bundle win7-x86-bundle win-lite-bundle win-lite-x86-bundle win7-lite-bundle win7-lite-x86-bundle
           cp artifacts/df5c-p2p-binaries/p2p-server-linux-amd64 release-assets/
           cp artifacts/df5c-p2p-binaries/p2p-server-linux-arm64 release-assets/
           cp artifacts/df5c-p2p-binaries/p2p-agent-linux-amd64 release-assets/
@@ -161,6 +162,26 @@ jobs:
           cp artifacts/df5c-p2p-windows-gui/p2p-agent-gui.exe win7-x86-bundle/
           cp artifacts/df5c-p2p-windows-gui/wintun-x86.dll win7-x86-bundle/wintun.dll
           (cd win7-x86-bundle && zip -r ../release-assets/df5c-p2p-windows7-x86.zip .)
+
+          cp artifacts/df5c-p2p-binaries/p2p-agent-windows-amd64.exe win-lite-bundle/
+          cp artifacts/df5c-p2p-windows-gui/p2p-agent-gui-lite.exe win-lite-bundle/p2p-agent-gui.exe
+          cp artifacts/df5c-p2p-windows-gui/wintun.dll win-lite-bundle/
+          (cd win-lite-bundle && zip -r ../release-assets/df5c-p2p-windows-lite-amd64.zip .)
+
+          cp artifacts/df5c-p2p-binaries/p2p-agent-windows-386.exe win-lite-x86-bundle/
+          cp artifacts/df5c-p2p-windows-gui/p2p-agent-gui-lite.exe win-lite-x86-bundle/p2p-agent-gui.exe
+          cp artifacts/df5c-p2p-windows-gui/wintun-x86.dll win-lite-x86-bundle/wintun.dll
+          (cd win-lite-x86-bundle && zip -r ../release-assets/df5c-p2p-windows-lite-x86.zip .)
+
+          cp artifacts/df5c-p2p-win7-agent/p2p-agent-windows-amd64.exe win7-lite-bundle/
+          cp artifacts/df5c-p2p-windows-gui/p2p-agent-gui-lite.exe win7-lite-bundle/p2p-agent-gui.exe
+          cp artifacts/df5c-p2p-windows-gui/wintun.dll win7-lite-bundle/
+          (cd win7-lite-bundle && zip -r ../release-assets/df5c-p2p-windows7-lite-amd64.zip .)
+
+          cp artifacts/df5c-p2p-win7-agent/p2p-agent-windows-386.exe win7-lite-x86-bundle/
+          cp artifacts/df5c-p2p-windows-gui/p2p-agent-gui-lite.exe win7-lite-x86-bundle/p2p-agent-gui.exe
+          cp artifacts/df5c-p2p-windows-gui/wintun-x86.dll win7-lite-x86-bundle/wintun.dll
+          (cd win7-lite-x86-bundle && zip -r ../release-assets/df5c-p2p-windows7-lite-x86.zip .)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

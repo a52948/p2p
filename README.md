@@ -12,6 +12,11 @@
   - Go 服务端将 `token`、`admin_user`、`admin_pass`（明文，`0600` 权限）、自定义网段与固定 IP 持久化到 `networks-state.json`；默认管理员账号密码为 `admin` / `admin123`（请务必修改）。
 - **按 Network 自定义 IPv4 网段**：登录 `/admin` → **「网段管理」**，可为每个 `Network` 独立设置 CIDR 网段（`/8`–`/30`，默认 `10.10.0.0/24`）。不同 `Network` 相互隔离，可使用相同或不同网段。
 - **公共 STUN 打洞 + AES-256-GCM 混淆**：中心节点无需开放 UDP 端口；数据经 **AES-256-GCM + 随机 12 字节 Nonce + 0~32 字节随机尾部填充** 封装，打洞成功走 `DIRECT` 直连，失败或手动切换时走 `RELAY`（服务端无法解密业务数据）。
+- **Windows 同仓库双版本发布（完整版 + 清爽版 `LITE`）**：
+  - 使用同一份 `windows-gui/P2PAgentGUI.cs` 通过条件编译（`/define:LITE`）同时编译发布两套 Release 包：
+    - **完整版**（`df5c-p2p-windows-*.zip`、`df5c-p2p-windows7-*.zip`）：包含 P2P 打洞/中继、端口检测、应用连接规则、双击默认应用、内置免确认远程桌面与三张实时图表。
+    - **清爽版**（`df5c-p2p-windows-lite-*.zip`、`df5c-p2p-windows7-lite-*.zip`）：仅保留 P2P 打洞/中继、端口检测、双击复制 IP 与三张实时图表，隐藏「端口规则」、应用连接菜单与内置远程桌面。
+  - **高清图表与 DPI 适配**：启动时调用 `SetProcessDPIAware()` 解决高分屏（125%/150%）模糊问题，图表启用 `ClearTypeGridFit`、`PixelOffsetMode.HighQuality`、渐变面积填充、圆角线帽与环心数值展示。
 - **实时监测三卡片（Windows / 安卓双端）**：
   - 后端 `cmd/agent/main.go` 与 `mobile/mobile.go` 每 1 秒输出 `[STATS]` 真实采样数据（覆盖直连 UDP 与中继 WebSocket 收发字节、探针 `seq` 精确 RTT 与在途超时丢包率）。
   - 双端均通过原生矢量绘图（Windows GDI+ / Android `Canvas`）实时展示 **网络速度**（滚动折线图）、**网络质量**（延迟/丢包环形图）、**流量统计**（累计上传/下载环形图）。

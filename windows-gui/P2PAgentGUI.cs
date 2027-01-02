@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
 using System.Globalization;
 using System.IO;
 using System.Net.Sockets;
@@ -14,9 +16,15 @@ using System.Threading;
 using System.Reflection;
 using System.Windows.Forms;
 
+#if LITE
+[assembly: AssemblyTitle("DF-5C P2P 清爽版")]
+[assembly: AssemblyProduct("DF-5C P2P 清爽版")]
+[assembly: AssemblyDescription("DF-5C P2P Lite Encrypted Tunnel Client")]
+#else
 [assembly: AssemblyTitle("DF-5C P2P")]
 [assembly: AssemblyProduct("DF-5C P2P")]
 [assembly: AssemblyDescription("DF-5C P2P Encrypted Tunnel Client")]
+#endif
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
 
@@ -24,9 +32,13 @@ namespace DF5CP2PGUI
 {
     static class Program
     {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
         [STAThread]
         static void Main(string[] args)
         {
+            try { SetProcessDPIAware(); } catch { }
             bool autoStart = false;
             if (args != null)
             {
@@ -192,7 +204,11 @@ namespace DF5CP2PGUI
 
         private void InitUI()
         {
+#if LITE
+            Text = "DF-5C P2P 清爽版";
+#else
             Text = "DF-5C P2P";
+#endif
             Size = new Size(760, 640);
             MinimumSize = new Size(640, 480);
             StartPosition = FormStartPosition.CenterScreen;
@@ -241,6 +257,7 @@ namespace DF5CP2PGUI
             };
             btnScanPorts.Click += (s, e) => ScanSelectedPeerPorts(2);
 
+#if !LITE
             btnPortCfg = new Button
             {
                 Text = "端口规则",
@@ -248,11 +265,16 @@ namespace DF5CP2PGUI
                 Size = new Size(84, 34)
             };
             btnPortCfg.Click += (s, e) => OpenPortRulesDialog("");
+#endif
 
             btnClearLog = new Button
             {
                 Text = "清空日志",
+#if LITE
+                Location = new Point(314, 9),
+#else
                 Location = new Point(406, 9),
+#endif
                 Size = new Size(80, 34)
             };
             btnClearLog.Click += (s, e) => txtLogs.Clear();
@@ -271,18 +293,30 @@ namespace DF5CP2PGUI
             btnAbout = new Button
             {
                 Text = "关于",
+#if LITE
+                Location = new Point(402, 9),
+#else
                 Location = new Point(494, 9),
+#endif
                 Size = new Size(64, 34)
             };
             btnAbout.Click += (s, e) => ShowAboutDialog();
 
+#if LITE
+            pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnClearLog, btnAbout, lblStatus });
+#else
             pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnPortCfg, btnClearLog, btnAbout, lblStatus });
+#endif
 
             // 2) Collapsible Configuration Panel
             pnlConfig = new Panel
             {
                 Dock = DockStyle.Top,
+#if LITE
+                Height = 296,
+#else
                 Height = 330,
+#endif
                 BackColor = Color.FromArgb(248, 250, 252),
                 BorderStyle = BorderStyle.FixedSingle
             };
@@ -373,6 +407,7 @@ namespace DF5CP2PGUI
             pnlConfig.Controls.Add(chkInsecure);
             pnlConfig.Controls.Add(chkDebug);
             pnlConfig.Controls.Add(chkAutoStart);
+#if !LITE
             y += rowH;
 
             chkRdpEnabled = new CheckBox
@@ -407,6 +442,7 @@ namespace DF5CP2PGUI
             pnlConfig.Controls.Add(txtRdpPass);
             pnlConfig.Controls.Add(lblRdpPort);
             pnlConfig.Controls.Add(txtRdpPort);
+#endif
 
             // 3) Main Split View: Large Neighbor Table (top) + Resizable Logs (bottom)
             splitMain = new SplitContainer
@@ -422,7 +458,11 @@ namespace DF5CP2PGUI
             {
                 Dock = DockStyle.Top,
                 Height = 26,
+#if LITE
+                Text = "在线邻居节点 (0)  —  双击 IP 复制地址，双击其他列检测端口，右键切换直连 / 中继",
+#else
                 Text = "在线邻居节点 (0)  —  双击 IP 复制地址，双击其他列触发默认规则，右键可设默认 / 切换直连中继",
+#endif
                 TextAlign = ContentAlignment.MiddleLeft,
                 Padding = new Padding(10, 0, 0, 0),
                 BackColor = Color.FromArgb(241, 245, 249),
@@ -481,6 +521,7 @@ namespace DF5CP2PGUI
                         return;
                     }
                 }
+#if !LITE
                 if (hit.Item != null)
                 {
                     string peerId = hit.Item.SubItems[0].Text;
@@ -494,6 +535,7 @@ namespace DF5CP2PGUI
                     }
                     AppendLog("[GUI] " + peerId + " 尚未设置双击默认规则，已执行端口检测（右键邻居可设置默认规则）");
                 }
+#endif
                 ScanSelectedPeerPorts();
             };
             var pnlExtraPort = new Panel
@@ -903,7 +945,15 @@ namespace DF5CP2PGUI
             finally
             {
                 agentProc = null;
-                SafeInvoke(() => { lvPeers.Items.Clear(); lblPeers.Text = "在线邻居节点 (0)  —  双击 IP 复制地址，双击其他列触发默认规则，右键可设默认 / 切换直连中继"; });
+                SafeInvoke(() =>
+                {
+                    lvPeers.Items.Clear();
+#if LITE
+                    lblPeers.Text = "在线邻居节点 (0)  —  双击 IP 复制地址，双击其他列检测端口，右键切换直连 / 中继";
+#else
+                    lblPeers.Text = "在线邻居节点 (0)  —  双击 IP 复制地址，双击其他列触发默认规则，右键可设默认 / 切换直连中继";
+#endif
+                });
                 UpdateRunningState(false);
             }
         }
@@ -912,7 +962,11 @@ namespace DF5CP2PGUI
         {
             using (var dlg = new Form())
             {
+#if LITE
+                dlg.Text = "关于 DF-5C P2P 清爽版";
+#else
                 dlg.Text = "关于 DF-5C P2P";
+#endif
                 dlg.Size = new Size(430, 235);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
@@ -922,7 +976,11 @@ namespace DF5CP2PGUI
 
                 var lblTitle = new Label
                 {
+#if LITE
+                    Text = "DF-5C P2P 清爽版",
+#else
                     Text = "DF-5C P2P",
+#endif
                     Location = new Point(22, 18),
                     Size = new Size(370, 28),
                     Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold),
@@ -938,7 +996,11 @@ namespace DF5CP2PGUI
                 };
                 var lblDesc = new Label
                 {
+#if LITE
+                    Text = "清爽版仅保留 P2P 打洞/中继组网、端口检测与实时流量质量图表，不含应用连接与远程桌面。",
+#else
                     Text = "轻量级跨平台 P2P 加密组网客户端，支持 HTTPS/WSS 信令、STUN 打洞直连、中继回退与实时流量质量监测。",
+#endif
                     Location = new Point(24, 74),
                     Size = new Size(366, 44),
                     Font = new Font("Microsoft YaHei UI", 9F),
@@ -1100,6 +1162,9 @@ namespace DF5CP2PGUI
         private static void DrawCardBackground(Graphics g, Rectangle bounds, string title, int iconType)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             var rect = new Rectangle(bounds.X + 1, bounds.Y + 1, Math.Max(10, bounds.Width - 3), Math.Max(10, bounds.Height - 3));
             using (var gp = RoundedRect(rect, 9))
             using (var bg = new SolidBrush(Color.White))
@@ -1151,6 +1216,15 @@ namespace DF5CP2PGUI
             for (int i = 0; i < rxSpeedHist.Count; i++) if (rxSpeedHist[i] > maxVal) maxVal = rxSpeedHist[i];
             maxVal *= 1.15;
 
+            using (var gridPen = new Pen(Color.FromArgb(241, 245, 249), 1f))
+            {
+                gridPen.DashStyle = DashStyle.Dash;
+                for (int gi = 1; gi <= 2; gi++)
+                {
+                    int gy = chartRect.Top + (int)(chartRect.Height * gi / 3.0);
+                    g.DrawLine(gridPen, chartRect.Left, gy, chartRect.Right, gy);
+                }
+            }
             using (var basePen = new Pen(Color.FromArgb(226, 232, 240), 1f))
             {
                 g.DrawLine(basePen, chartRect.Left, chartRect.Bottom, chartRect.Right, chartRect.Bottom);
@@ -1175,8 +1249,34 @@ namespace DF5CP2PGUI
                     float y = chartRect.Bottom - (float)(rxSpeedHist[i] / maxVal) * (chartRect.Height - 2);
                     rxPts[i] = new PointF(x, y);
                 }
-                if (txPts.Length >= 2) using (var pTx = new Pen(Color.FromArgb(240, 90, 78), 1.8f)) g.DrawLines(pTx, txPts);
-                if (rxPts.Length >= 2) using (var pRx = new Pen(Color.FromArgb(92, 184, 92), 1.8f)) g.DrawLines(pRx, rxPts);
+                if (rxPts.Length >= 2)
+                {
+                    using (var path = new GraphicsPath())
+                    {
+                        path.AddLines(rxPts);
+                        path.AddLine(rxPts[rxPts.Length - 1].X, chartRect.Bottom, rxPts[0].X, chartRect.Bottom);
+                        path.CloseFigure();
+                        using (var fill = new LinearGradientBrush(chartRect, Color.FromArgb(46, 34, 197, 94), Color.FromArgb(4, 34, 197, 94), LinearGradientMode.Vertical))
+                            g.FillPath(fill, path);
+                    }
+                }
+                if (txPts.Length >= 2)
+                {
+                    using (var path = new GraphicsPath())
+                    {
+                        path.AddLines(txPts);
+                        path.AddLine(txPts[txPts.Length - 1].X, chartRect.Bottom, txPts[0].X, chartRect.Bottom);
+                        path.CloseFigure();
+                        using (var fill = new LinearGradientBrush(chartRect, Color.FromArgb(40, 239, 68, 68), Color.FromArgb(4, 239, 68, 68), LinearGradientMode.Vertical))
+                            g.FillPath(fill, path);
+                    }
+                }
+                if (rxPts.Length >= 2)
+                    using (var pRx = new Pen(Color.FromArgb(34, 197, 94), 2.0f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawLines(pRx, rxPts);
+                if (txPts.Length >= 2)
+                    using (var pTx = new Pen(Color.FromArgb(239, 68, 68), 2.0f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawLines(pTx, txPts);
             }
             else
             {
@@ -1209,15 +1309,12 @@ namespace DF5CP2PGUI
             var ringRect = new Rectangle(20, ringY, ringSize, ringSize);
             bool active = statRunning && statOnlinePeers > 0 && statRttMs >= 0;
 
-            using (var pGray = new Pen(Color.FromArgb(220, 223, 230), 9.5f))
-            using (var pGreen = new Pen(Color.FromArgb(103, 194, 58), 9.5f))
-            using (var pRed = new Pen(Color.FromArgb(245, 108, 108), 9.5f))
+            using (var pGray = new Pen(Color.FromArgb(226, 232, 240), 9.0f))
+            using (var pGreen = new Pen(Color.FromArgb(34, 197, 94), 9.0f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var pRed = new Pen(Color.FromArgb(239, 68, 68), 9.0f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
-                if (!active)
-                {
-                    g.DrawEllipse(pGray, ringRect);
-                }
-                else
+                g.DrawEllipse(pGray, ringRect);
+                if (active)
                 {
                     float lossSweep = (float)(statLossPct * 3.6);
                     if (lossSweep < 0) lossSweep = 0;
@@ -1226,6 +1323,12 @@ namespace DF5CP2PGUI
                     if (okSweep > 0) g.DrawArc(pGreen, ringRect, -90, okSweep);
                     if (lossSweep > 0) g.DrawArc(pRed, ringRect, -90 + okSweep, lossSweep);
                 }
+            }
+            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var fCtr = new Font("Microsoft YaHei UI", 8.0F, FontStyle.Bold))
+            using (var bCtr = new SolidBrush(active ? Color.FromArgb(15, 23, 42) : Color.FromArgb(148, 163, 184)))
+            {
+                g.DrawString(active ? (statRttMs.ToString() + "ms") : "--", fCtr, bCtr, ringRect, sfC);
             }
 
             int lx = Math.Max(92, w - 74);
@@ -1270,22 +1373,19 @@ namespace DF5CP2PGUI
             var ringRect = new Rectangle(20, ringY, ringSize, ringSize);
             double total = (double)statTxTotal + (double)statRxTotal;
 
-            using (var pUp = new Pen(Color.FromArgb(38, 198, 218), 9.5f))
-            using (var pDn = new Pen(Color.FromArgb(66, 165, 245), 9.5f))
+            using (var pTrack = new Pen(Color.FromArgb(226, 232, 240), 9.0f))
+            using (var pUp = new Pen(Color.FromArgb(6, 182, 212), 9.0f))
+            using (var pDn = new Pen(Color.FromArgb(59, 130, 246), 9.0f))
             {
-                if (total <= 0)
-                {
-                    g.DrawArc(pDn, ringRect, 182, 176);
-                    g.DrawArc(pUp, ringRect, 2, 176);
-                }
-                else
+                g.DrawEllipse(pTrack, ringRect);
+                if (total > 0)
                 {
                     float upSweep = (float)(statTxTotal / total * 360.0);
                     float dnSweep = 360f - upSweep;
-                    if (upSweep > 2 && dnSweep > 2)
+                    if (upSweep > 3 && dnSweep > 3)
                     {
-                        g.DrawArc(pUp, ringRect, 0, upSweep - 2);
-                        g.DrawArc(pDn, ringRect, upSweep, dnSweep - 2);
+                        g.DrawArc(pUp, ringRect, -90, upSweep - 2);
+                        g.DrawArc(pDn, ringRect, -90 + upSweep, dnSweep - 2);
                     }
                     else if (upSweep >= dnSweep)
                     {
@@ -1296,6 +1396,12 @@ namespace DF5CP2PGUI
                         g.DrawEllipse(pDn, ringRect);
                     }
                 }
+            }
+            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var fCtr = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Bold))
+            using (var bCtr = new SolidBrush(total > 0 ? Color.FromArgb(15, 23, 42) : Color.FromArgb(148, 163, 184)))
+            {
+                g.DrawString(total > 0 ? FormatBytes(total).Replace(" ", "") : "0B", fCtr, bCtr, ringRect, sfC);
             }
 
             int lx = Math.Max(92, w - 74);
@@ -1359,7 +1465,11 @@ namespace DF5CP2PGUI
                 lvPeers.Items.Add(lvi);
             }
             lvPeers.EndUpdate();
+#if LITE
+            lblPeers.Text = "在线邻居节点 (" + lvPeers.Items.Count + ")  —  双击 IP 复制地址，双击其他列检测端口，右键切换直连 / 中继";
+#else
             lblPeers.Text = "在线邻居节点 (" + lvPeers.Items.Count + ")  —  双击 IP 复制地址，双击其他列触发默认规则，右键可设默认 / 切换直连中继";
+#endif
         }
 
         private static List<int> ParsePortExpression(string expr)
@@ -1605,19 +1715,27 @@ namespace DF5CP2PGUI
             string vip = item.SubItems[1].Text;
             string portsText = item.SubItems[5].Text;
 
+#if !LITE
             var rdpItem = new ToolStripMenuItem("远程桌面（内置免确认）");
             rdpItem.Click += (s, e) => LaunchBuiltinRemoteDesktop(id, vip);
             peerMenu.Items.Add(rdpItem);
             peerMenu.Items.Add(new ToolStripSeparator());
+#endif
 
-            var scanItem = new ToolStripMenuItem("检测 " + id + " 应用端口");
+            var scanItem = new ToolStripMenuItem("检测 " + id + " 端口");
+#if LITE
+            scanItem.Click += (s, e) => ScanSelectedPeerPorts(2);
+#else
+            scanItem.Text = "检测 " + id + " 应用端口";
             scanItem.Click += (s, e) => ScanSelectedPeerPorts(1);
+#endif
             peerMenu.Items.Add(scanItem);
 
             var relayItem = new ToolStripMenuItem("切换 " + id + " 为中继（秒切并通知对端）");
             relayItem.Click += (s, e) => SendPeerMode(id, "relay");
             var p2pItem = new ToolStripMenuItem("恢复 " + id + " 为 P2P 直连");
             p2pItem.Click += (s, e) => SendPeerMode(id, "p2p");
+#if !LITE
             var customItem = new ToolStripMenuItem("自定义连接 / 添加 " + id + " 专属应用...");
             customItem.Click += (s, e) => OpenCustomConnectDialog(id, vip);
             var cfgItem = new ToolStripMenuItem("管理 " + id + " 专属应用...");
@@ -1625,6 +1743,7 @@ namespace DF5CP2PGUI
             peerMenu.Items.Add(new ToolStripSeparator());
             peerMenu.Items.Add(customItem);
             peerMenu.Items.Add(cfgItem);
+#endif
             peerMenu.Items.Add(new ToolStripSeparator());
             peerMenu.Items.Add(relayItem);
             peerMenu.Items.Add(p2pItem);
@@ -1654,6 +1773,7 @@ namespace DF5CP2PGUI
             }
             launchList.Sort();
 
+#if !LITE
             if (launchList.Count > 0)
             {
                 peerMenu.Items.Add(new ToolStripSeparator());
@@ -1701,6 +1821,7 @@ namespace DF5CP2PGUI
                 }
                 peerMenu.Items.Add(defMenu);
             }
+#endif
         }
 
         private PortRule FindPortRule(string peerId, int port)
@@ -2302,10 +2423,14 @@ namespace DF5CP2PGUI
             sb.AppendLine("  \"insecure_skip_verify\": " + (chkInsecure.Checked ? "true" : "false") + ",");
             string modeVal = (cmbMode.SelectedIndex == 1) ? "relay" : "p2p";
             sb.AppendLine("  \"mode\": \"" + modeVal + "\",");
+#if LITE
+            sb.AppendLine("  \"debug\": " + (chkDebug.Checked ? "true" : "false"));
+#else
             sb.AppendLine("  \"debug\": " + (chkDebug.Checked ? "true" : "false") + ",");
             sb.AppendLine("  \"remote_desktop_enabled\": " + (chkRdpEnabled.Checked ? "true" : "false") + ",");
             sb.AppendLine("  \"remote_desktop_password\": \"" + EscJson(txtRdpPass.Text) + "\",");
             sb.AppendLine("  \"remote_desktop_port\": " + GetRemoteDesktopPort());
+#endif
             sb.AppendLine("}");
             File.WriteAllText(configPath, sb.ToString(), new UTF8Encoding(false));
         }
@@ -2338,10 +2463,12 @@ namespace DF5CP2PGUI
                 string modeVal = ExtractJsonString(json, "mode", "p2p").ToLowerInvariant();
                 cmbMode.SelectedIndex = (modeVal == "relay") ? 1 : 0;
                 chkDebug.Checked = Regex.IsMatch(json, "\"debug\"\\s*:\\s*true");
+#if !LITE
                 chkRdpEnabled.Checked = Regex.IsMatch(json, "\"remote_desktop_enabled\"\\s*:\\s*true");
                 txtRdpPass.Text = ExtractJsonString(json, "remote_desktop_password", "");
                 var pm = Regex.Match(json, "\"remote_desktop_port\"\\s*:\\s*(\\d+)");
                 txtRdpPort.Text = pm.Success ? pm.Groups[1].Value : "5980";
+#endif
             }
             catch (Exception ex)
             {
