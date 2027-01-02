@@ -46,6 +46,9 @@ type rdpInputEvent struct {
 	Delta int32   `json:"delta"`
 	VK    uint32  `json:"vk"`
 	Text  string  `json:"text,omitempty"`
+	Mode    string `json:"mode,omitempty"`
+	Width   int    `json:"width,omitempty"`
+	Quality int    `json:"quality,omitempty"`
 }
 
 type linuxRDPServer struct {
@@ -186,16 +189,16 @@ func (s *linuxRDPServer) refreshScreenSize() {
 	}
 }
 
-func (s *linuxRDPServer) captureJPEG() ([]byte, error) {
+func (s *linuxRDPServer) captureJPEG(maxW, quality int) ([]byte, error) {
 	var cmd *exec.Cmd
 	switch s.captureCmd {
 	case "ffmpeg":
 		cmd = exec.Command("ffmpeg", "-loglevel", "error", "-f", "x11grab", "-i", s.display,
-			"-vframes", "1", "-vf", "scale=min(1280\\,iw):-2", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg", "-")
+			"-vframes", "1", "-vf", fmt.Sprintf("scale=min(%d\\,iw):-2", maxW), "-q:v", strconv.Itoa(func() int { if quality >= 84 { return 3 }; if quality >= 74 { return 4 }; return 6 }()), "-f", "image2pipe", "-vcodec", "mjpeg", "-")
 		cmd.Env = s.cmdEnv()
 		return cmd.Output()
 	case "import":
-		cmd = exec.Command("import", "-display", s.display, "-window", "root", "-resize", "1280x>", "-quality", "48", "jpg:-")
+		cmd = exec.Command("import", "-display", s.display, "-window", "root", "-resize", fmt.Sprintf("%dx>", maxW), "-quality", strconv.Itoa(quality), "jpg:-")
 		cmd.Env = s.cmdEnv()
 		return cmd.Output()
 	default:
@@ -431,10 +434,41 @@ func (s *linuxRDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("[RDP] Linux viewer connected from %s", rdpLinuxClientIP(r))
+	var qmu sync.Mutex
+	capW, capQ := 1920, 78
+	getCap := func() (int, int) {
+		qmu.Lock()
+		defer qmu.Unlock()
+		return capW, capQ
+	}
+	setCap := func(w, q int, mode string) {
+		qmu.Lock()
+		if w > 0 {
+			if w < 640 {
+				w = 640
+			} else if w > 3840 {
+				w = 3840
+			}
+			capW = w
+		}
+		if q > 0 {
+			if q < 40 {
+				q = 40
+			} else if q > 92 {
+				q = 92
+			}
+			capQ = q
+		} else if mode == "hd" {
+			capQ = 86
+		} else if mode == "std" {
+			capQ = 76
+		}
+		qmu.Unlock()
+	}
 	var writeMu sync.Mutex
 	go func() {
 		sendOne := func() error {
-			jpg, err := s.captureJPEG()
+			jpg, err := s.captureJPEG(getCap())
 			if err != nil {
 				log.Printf("[RDP] Linux capture error: %v", err)
 				return err
@@ -477,6 +511,10 @@ func (s *linuxRDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		var ev rdpInputEvent
 		if err := json.Unmarshal(payload, &ev); err != nil {
+			continue
+		}
+		if ev.Type == "quality" || ev.Type == "viewport" {
+			setCap(ev.Width, ev.Quality, ev.Mode)
 			continue
 		}
 		s.applyInput(ev)
@@ -573,7 +611,7 @@ const linuxRDPViewerHTML = `<!doctype html>
   button:hover{background:#1d4ed8}
   #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
   #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000;overflow:hidden}
-  #screen{width:100%;height:100%;object-fit:contain;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #screen{width:100%;height:100%;object-fit:contain;image-rendering:auto;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
   #stage.rotated{top:50%;left:50%;right:auto;bottom:auto;width:100dvh;width:100vh;height:100vw;transform:translate(-50%,-50%) rotate(90deg);transform-origin:center center}
   #tools{position:fixed;top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));display:none;gap:6px;z-index:12}
   #tools button{width:auto;margin:0;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:13px;font-weight:500;backdrop-filter:blur(4px)}
@@ -602,6 +640,7 @@ const linuxRDPViewerHTML = `<!doctype html>
 <div id="bar">已连接 · 点击/拖拽操作，长按右键</div>
 <div id="tools">
   <button id="rotBtn" type="button" title="横屏/竖屏切换">↻ 横屏</button>
+  <button id="qBtn" type="button" title="切换画质：自动 / 省流 / 高清 / 原画">画质:自动</button>
   <button id="zoomBtn" type="button" title="放大/还原 (1×/2×)">🔍</button>
   <button id="fsBtn" type="button" title="全屏">⛶</button>
   <button id="upBtn" type="button" title="上传文件到被控端下载目录">↑</button>
@@ -630,6 +669,7 @@ const img = document.getElementById('screen');
 const bar = document.getElementById('bar');
 const tools = document.getElementById('tools');
 const rotBtn = document.getElementById('rotBtn');
+const qBtn = document.getElementById('qBtn');
 const zoomBtn = document.getElementById('zoomBtn');
 const fsBtn = document.getElementById('fsBtn');
 const kbBtn = document.getElementById('kbBtn');
@@ -665,6 +705,7 @@ function applyZoom() {
   }
   img.style.transform = zoom === 1 ? '' : ('translate(' + panX + 'px,' + panY + 'px) scale(' + zoom + ')');
   zoomBtn.textContent = zoom > 1 ? ('🔍 ' + zoom.toFixed(1) + '×') : '🔍';
+  scheduleViewport();
 }
 function toggleZoom() {
   if (zoom > 1.05) { zoom = 1; panX = 0; panY = 0; }
@@ -697,6 +738,7 @@ window.addEventListener('resize', () => {
   } else if (isRotated) {
     fitRotatedStage();
   }
+  scheduleViewport();
 });
 
 async function toggleRotate() {
@@ -778,11 +820,58 @@ function mapCoords(clientX, clientY) {
 }
 function norm(e) { return mapCoords(e.clientX, e.clientY); }
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+const qPresets = [
+  {id:'auto', label:'自动'},
+  {id:'low',  label:'省流', width:1024, quality:50},
+  {id:'hd',   label:'高清', width:1920, quality:82},
+  {id:'raw',  label:'原画', width:3840, quality:92}
+];
+let qIdx = 0;
+try {
+  const savedQ = localStorage.getItem('df5c_rdp_quality');
+  const fi = qPresets.findIndex(p => p.id === savedQ);
+  if (fi >= 0) qIdx = fi;
+} catch (_) {}
+qBtn.textContent = '画质:' + qPresets[qIdx].label;
+
+let vpTimer = null, lastVPKey = '';
+function sendViewportNow() {
+  if (!ws || ws.readyState !== 1) return;
+  const preset = qPresets[qIdx];
+  let targetW, quality;
+  if (preset.id === 'auto') {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const baseW = isRotated ? window.innerHeight : window.innerWidth;
+    targetW = Math.round(Math.max(800, Math.min(3840, baseW * dpr * zoom)));
+    quality = zoom > 1.2 ? 86 : 78;
+  } else {
+    targetW = preset.width;
+    quality = preset.quality;
+  }
+  const key = preset.id + ':' + targetW + 'x' + quality;
+  if (key === lastVPKey) return;
+  lastVPKey = key;
+  send({type:'viewport', width: targetW, quality: quality});
+}
+qBtn.addEventListener('click', () => {
+  qIdx = (qIdx + 1) % qPresets.length;
+  const preset = qPresets[qIdx];
+  qBtn.textContent = '画质:' + preset.label;
+  try { localStorage.setItem('df5c_rdp_quality', preset.id); } catch (_) {}
+  lastVPKey = '';
+  sendViewportNow();
+  showBar('已切换画质：' + preset.label, true);
+});
+function scheduleViewport() {
+  clearTimeout(vpTimer);
+  vpTimer = setTimeout(sendViewportNow, 180);
+}
 
 function startWS(token) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(proto + '://' + location.host + '/ws/rdp?token=' + encodeURIComponent(token));
   ws.binaryType = 'blob';
+  ws.onopen = () => { lastVPKey = ''; sendViewportNow(); };
   ws.onmessage = e => {
     const url = URL.createObjectURL(e.data);
     img.src = url;
