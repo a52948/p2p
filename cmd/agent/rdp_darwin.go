@@ -1,0 +1,905 @@
+//go:build darwin
+
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultRDPPort   = 5980
+	rdpMaxFailures   = 5
+	rdpLockoutPeriod = 10 * time.Minute
+	rdpSessionTTL    = 12 * time.Hour
+)
+
+type rdpInputEvent struct {
+	Type  string  `json:"type"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Btn   string  `json:"btn"`
+	Delta int32   `json:"delta"`
+	VK    uint32  `json:"vk"`
+	Text  string  `json:"text,omitempty"`
+}
+
+type darwinRDPServer struct {
+	password    string
+	hasCliclick bool
+	hasSips     bool
+
+	mu          sync.Mutex
+	failures    map[string]int
+	lockedUntil map[string]time.Time
+	tokens      map[string]time.Time
+}
+
+func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
+	if !a.cfg.RemoteDesktopEnabled {
+		return
+	}
+	if strings.TrimSpace(a.cfg.RemoteDesktopPassword) == "" {
+		log.Printf("[RDP] remote_desktop_enabled=true but password is empty; disabled for safety")
+		return
+	}
+	if _, err := exec.LookPath("screencapture"); err != nil {
+		log.Printf("[RDP] macOS screencapture not found; remote desktop disabled")
+		return
+	}
+	port := a.cfg.RemoteDesktopPort
+	if port <= 0 || port > 65535 {
+		port = defaultRDPPort
+	}
+	_, hasCliclick := exec.LookPath("cliclick")
+	_, hasSips := exec.LookPath("sips")
+	if hasCliclick != nil {
+		log.Printf("[RDP] tip: install cliclick (brew install cliclick) for full macOS mouse control; screen view, upload, and clipboard paste work out of the box")
+	}
+
+	srv := &darwinRDPServer{
+		password:    a.cfg.RemoteDesktopPassword,
+		hasCliclick: hasCliclick == nil,
+		hasSips:     hasSips == nil,
+		failures:    make(map[string]int),
+		lockedUntil: make(map[string]time.Time),
+		tokens:      make(map[string]time.Time),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", srv.handleIndex)
+	mux.HandleFunc("/api/login", srv.handleLogin)
+	mux.HandleFunc("/ws/rdp", srv.handleWS)
+	mux.HandleFunc("/api/upload", func(w http.ResponseWriter, r *http.Request) { handleRDPUpload(w, r, srv.validToken) })
+
+	addr := fmt.Sprintf("%s:%d", virtualIP, port)
+	go func() {
+		var ln net.Listener
+		var err error
+		for i := 0; i < 15; i++ {
+			ln, err = net.Listen("tcp", addr)
+			if err == nil {
+				break
+			}
+			time.Sleep(1 * time.Second)
+		}
+		if err != nil {
+			log.Printf("[RDP] failed to listen on %s: %v", addr, err)
+			return
+		}
+		log.Printf("[RDP] macOS built-in remote desktop listening on http://%s (virtual IP only; grant Screen Recording & Accessibility permissions if prompted)", addr)
+		if err := http.Serve(ln, mux); err != nil {
+			log.Printf("[RDP] server stopped: %v", err)
+		}
+	}()
+}
+
+func darwinRDPClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *darwinRDPServer) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(darwinRDPViewerHTML))
+}
+
+func (s *darwinRDPServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ip := darwinRDPClientIP(r)
+	now := time.Now()
+
+	s.mu.Lock()
+	if until, ok := s.lockedUntil[ip]; ok && now.Before(until) {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "密码错误次数过多，已锁定 10 分钟"})
+		return
+	}
+	s.mu.Unlock()
+
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	ok := subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.password)) == 1
+	s.mu.Lock()
+	if !ok {
+		s.failures[ip]++
+		if s.failures[ip] >= rdpMaxFailures {
+			s.lockedUntil[ip] = now.Add(rdpLockoutPeriod)
+			s.failures[ip] = 0
+		}
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "密码错误"})
+		return
+	}
+	delete(s.failures, ip)
+	delete(s.lockedUntil, ip)
+	for k, exp := range s.tokens {
+		if now.After(exp) {
+			delete(s.tokens, k)
+		}
+	}
+	raw := make([]byte, 24)
+	_, _ = rand.Read(raw)
+	token := hex.EncodeToString(raw)
+	s.tokens[token] = now.Add(rdpSessionTTL)
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
+}
+
+func (s *darwinRDPServer) validToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.tokens[token]
+	if !ok || time.Now().After(exp) {
+		delete(s.tokens, token)
+		return false
+	}
+	return true
+}
+
+func (s *darwinRDPServer) captureJPEG() ([]byte, error) {
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("df5c-mac-%d.jpg", time.Now().UnixNano()))
+	defer os.Remove(tmp)
+
+	cmd := exec.Command("screencapture", "-x", "-t", "jpg", tmp)
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	if s.hasSips {
+		_ = exec.Command("sips", "-Z", "1280", "-s", "formatOptions", "50", tmp).Run()
+	}
+	return os.ReadFile(tmp)
+}
+
+func (s *darwinRDPServer) screenSize() (int, int) {
+	out, err := exec.Command("osascript", "-e", `tell application "Finder" to get bounds of window of desktop`).Output()
+	if err == nil {
+		parts := strings.Split(strings.TrimSpace(string(out)), ",")
+		if len(parts) == 4 {
+			w, e1 := strconv.Atoi(strings.TrimSpace(parts[2]))
+			h, e2 := strconv.Atoi(strings.TrimSpace(parts[3]))
+			if e1 == nil && e2 == nil && w > 0 && h > 0 {
+				return w, h
+			}
+		}
+	}
+	return 1440, 900
+}
+
+func (s *darwinRDPServer) handleInput(ev rdpInputEvent) {
+	if ev.Type == "paste" && ev.Text != "" {
+		pb := exec.Command("pbcopy")
+		pb.Stdin = strings.NewReader(ev.Text)
+		if err := pb.Run(); err != nil {
+			log.Printf("[RDP] macOS pbcopy error: %v", err)
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+		_ = exec.Command("osascript", "-e", `tell application "System Events" to keystroke "v" using command down`).Run()
+		return
+	}
+
+	sw, sh := s.screenSize()
+	x := int(ev.X * float64(sw))
+	y := int(ev.Y * float64(sh))
+	if x < 0 {
+		x = 0
+	} else if x >= sw {
+		x = sw - 1
+	}
+	if y < 0 {
+		y = 0
+	} else if y >= sh {
+		y = sh - 1
+	}
+
+	switch ev.Type {
+	case "move":
+		if s.hasCliclick {
+			_ = exec.Command("cliclick", fmt.Sprintf("m:%d,%d", x, y)).Run()
+		}
+	case "down":
+		if s.hasCliclick {
+			if ev.Btn == "right" {
+				_ = exec.Command("cliclick", fmt.Sprintf("rc:%d,%d", x, y)).Run()
+			} else {
+				_ = exec.Command("cliclick", fmt.Sprintf("dd:%d,%d", x, y)).Run()
+			}
+		}
+	case "up":
+		if s.hasCliclick && ev.Btn != "right" {
+			_ = exec.Command("cliclick", fmt.Sprintf("du:%d,%d", x, y)).Run()
+		}
+	case "keydown":
+		if ch := darwinVKToChar(ev.VK); ch != "" {
+			script := fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, ch)
+			_ = exec.Command("osascript", "-e", script).Run()
+		} else if code, ok := darwinVKToKeyCode(ev.VK); ok {
+			script := fmt.Sprintf(`tell application "System Events" to key code %d`, code)
+			_ = exec.Command("osascript", "-e", script).Run()
+		}
+	}
+}
+
+func darwinVKToChar(vk uint32) string {
+	if vk >= 65 && vk <= 90 {
+		return strings.ToLower(string(rune(vk)))
+	}
+	if vk >= 48 && vk <= 57 {
+		return string(rune(vk))
+	}
+	if vk == 32 {
+		return " "
+	}
+	return ""
+}
+
+func darwinVKToKeyCode(vk uint32) (int, bool) {
+	switch vk {
+	case 8:
+		return 51, true // Delete/Backspace
+	case 9:
+		return 48, true // Tab
+	case 13:
+		return 36, true // Return
+	case 27:
+		return 53, true // Escape
+	case 37:
+		return 123, true // Left
+	case 38:
+		return 126, true // Up
+	case 39:
+		return 124, true // Right
+	case 40:
+		return 125, true // Down
+	}
+	return 0, false
+}
+
+func (s *darwinRDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !s.validToken(r.URL.Query().Get("token")) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if key == "" {
+		http.Error(w, "missing websocket key", http.StatusBadRequest)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack not supported", http.StatusInternalServerError)
+		return
+	}
+	conn, brw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
+	if _, err := brw.WriteString(resp); err != nil {
+		return
+	}
+	if err := brw.Flush(); err != nil {
+		return
+	}
+
+	log.Printf("[RDP] macOS viewer connected from %s", darwinRDPClientIP(r))
+
+	done := make(chan struct{})
+	var wmu sync.Mutex
+	writeFrame := func(opcode byte, payload []byte) error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		header := make([]byte, 0, 10)
+		header = append(header, 0x80|opcode)
+		n := len(payload)
+		if n < 126 {
+			header = append(header, byte(n))
+		} else if n <= 65535 {
+			header = append(header, 126, byte(n>>8), byte(n))
+		} else {
+			var b [8]byte
+			binary.BigEndian.PutUint64(b[:], uint64(n))
+			header = append(header, 127)
+			header = append(header, b[:]...)
+		}
+		if _, err := conn.Write(header); err != nil {
+			return err
+		}
+		if n > 0 {
+			if _, err := conn.Write(payload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	go func() {
+		defer close(done)
+		r := bufio.NewReader(brw.Reader)
+		for {
+			b1, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			b2, err := r.ReadByte()
+			if err != nil {
+				return
+			}
+			opcode := b1 & 0x0f
+			if opcode == 8 {
+				return
+			}
+			masked := (b2 & 0x80) != 0
+			length := uint64(b2 & 0x7f)
+			if length == 126 {
+				var ext [2]byte
+				if _, err := io.ReadFull(r, ext[:]); err != nil {
+					return
+				}
+				length = uint64(binary.BigEndian.Uint16(ext[:]))
+			} else if length == 127 {
+				var ext [8]byte
+				if _, err := io.ReadFull(r, ext[:]); err != nil {
+					return
+				}
+				length = binary.BigEndian.Uint64(ext[:])
+			}
+			if length > 2<<20 {
+				return
+			}
+			var mask [4]byte
+			if masked {
+				if _, err := io.ReadFull(r, mask[:]); err != nil {
+					return
+				}
+			}
+			payload := make([]byte, length)
+			if length > 0 {
+				if _, err := io.ReadFull(r, payload); err != nil {
+					return
+				}
+			}
+			if masked {
+				for i := range payload {
+					payload[i] ^= mask[i%4]
+				}
+			}
+			if opcode == 9 {
+				_ = writeFrame(10, payload)
+				continue
+			}
+			if opcode == 1 {
+				var ev rdpInputEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					s.handleInput(ev)
+				}
+			}
+		}
+	}()
+
+	sendFrame := func() bool {
+		jpegData, err := s.captureJPEG()
+		if err != nil {
+			log.Printf("[RDP] macOS capture error: %v", err)
+			return true
+		}
+		if err := writeFrame(2, jpegData); err != nil {
+			log.Printf("[RDP] macOS writeWSFrame error: %v", err)
+			return false
+		}
+		return true
+	}
+
+	if !sendFrame() {
+		return
+	}
+	ticker := time.NewTicker(350 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			if !sendFrame() {
+				return
+			}
+		}
+	}
+}
+
+const darwinRDPViewerHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>DF-5C P2P 远程桌面</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;height:100dvh;background:#0b1120;color:#e2e8f0;font-family:-apple-system,"Microsoft YaHei UI",sans-serif;overflow:hidden}
+  #login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0f172a;padding:16px}
+  .box{width:min(340px,100%);background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  h2{margin:0 0 6px;font-size:18px}
+  p{margin:0 0 16px;font-size:13px;color:#94a3b8}
+  input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:14px;outline:none}
+  button{width:100%;margin-top:12px;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;font-size:14px;cursor:pointer}
+  button:hover{background:#1d4ed8}
+  #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
+  #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000;overflow:hidden}
+  #screen{width:100%;height:100%;object-fit:contain;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #stage.rotated{top:50%;left:50%;right:auto;bottom:auto;width:100dvh;width:100vh;height:100vw;transform:translate(-50%,-50%) rotate(90deg);transform-origin:center center}
+  #tools{position:fixed;top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));display:none;gap:6px;z-index:12}
+  #tools button{width:auto;margin:0;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:13px;font-weight:500;backdrop-filter:blur(4px)}
+  #tools button:active{background:#2563eb}
+  #kbInput{position:fixed;opacity:0;width:1px;height:1px;top:-100px;left:-100px}
+  #bar{position:fixed;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(15,23,42,.82);border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#cbd5e1;display:none;z-index:10;transition:opacity .35s;pointer-events:none;white-space:nowrap}
+  #bar.fade{opacity:0}
+  #pasteModal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(2,6,23,.68);z-index:20;padding:16px}
+  #pasteBox{width:min(420px,100%);background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+  #pasteBox textarea{width:100%;height:120px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:14px;outline:none;resize:vertical;font-family:inherit}
+  #pasteActs{display:flex;gap:8px;margin-top:10px}
+  #pasteActs button{margin:0}
+  #pasteCancel{background:#334155}
+</style>
+</head>
+<body>
+<div id="login">
+  <div class="box">
+    <h2>DF-5C P2P 远程桌面</h2>
+    <p>输入被控端设置的密码即可直接控制</p>
+    <input id="pwd" type="password" placeholder="被控密码" autofocus>
+    <button id="go">连接桌面</button>
+    <div id="err"></div>
+  </div>
+</div>
+<div id="bar">已连接 · 点击/拖拽操作，长按右键</div>
+<div id="tools">
+  <button id="rotBtn" type="button" title="横屏/竖屏切换">↻ 横屏</button>
+  <button id="zoomBtn" type="button" title="放大/还原 (1×/2×)">🔍</button>
+  <button id="fsBtn" type="button" title="全屏">⛶</button>
+  <button id="upBtn" type="button" title="上传文件到被控端下载目录">↑</button>
+  <button id="pasteBtn" type="button" title="发送/粘贴文本到远程桌面">📋</button>
+  <button id="kbBtn" type="button" title="软键盘">⌨</button>
+</div>
+<input id="fileInput" type="file" multiple style="display:none">
+<input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off">
+<div id="stage"><img id="screen" tabindex="0" draggable="false" alt=""></div>
+<div id="pasteModal">
+  <div id="pasteBox">
+    <h2 style="margin:0 0 6px;font-size:16px">发送 / 粘贴文本到远程桌面</h2>
+    <p style="margin:0 0 10px;font-size:12px;color:#94a3b8">粘贴中文、密码或命令后，将写入被控端剪贴板并自动执行 Ctrl+V</p>
+    <textarea id="pasteText" placeholder="在此长按粘贴或输入文本..."></textarea>
+    <div id="pasteActs">
+      <button id="pasteSend" type="button">发送并粘贴</button>
+      <button id="pasteCancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
+<script>
+const pwdEl = document.getElementById('pwd');
+const errEl = document.getElementById('err');
+const stage = document.getElementById('stage');
+const img = document.getElementById('screen');
+const bar = document.getElementById('bar');
+const tools = document.getElementById('tools');
+const rotBtn = document.getElementById('rotBtn');
+const zoomBtn = document.getElementById('zoomBtn');
+const fsBtn = document.getElementById('fsBtn');
+const kbBtn = document.getElementById('kbBtn');
+const upBtn = document.getElementById('upBtn');
+const fileInput = document.getElementById('fileInput');
+const pasteBtn = document.getElementById('pasteBtn');
+const pasteModal = document.getElementById('pasteModal');
+const pasteText = document.getElementById('pasteText');
+const pasteSend = document.getElementById('pasteSend');
+const pasteCancel = document.getElementById('pasteCancel');
+const kbInput = document.getElementById('kbInput');
+let ws = null, lastUrl = null, isRotated = false, barTimer = null, sessionToken = '', zoom = 1, panX = 0, panY = 0;
+
+function showBar(msg, autoFade) {
+  bar.textContent = msg;
+  bar.style.display = 'block';
+  bar.classList.remove('fade');
+  clearTimeout(barTimer);
+  if (autoFade) barTimer = setTimeout(() => bar.classList.add('fade'), 3500);
+}
+
+function applyZoom() {
+  zoom = Math.max(1, Math.min(3, zoom));
+  if (zoom <= 1.02) {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+  } else {
+    const maxX = (stage.clientWidth * (zoom - 1)) / 2;
+    const maxY = (stage.clientHeight * (zoom - 1)) / 2;
+    panX = Math.max(-maxX, Math.min(maxX, panX));
+    panY = Math.max(-maxY, Math.min(maxY, panY));
+  }
+  img.style.transform = zoom === 1 ? '' : ('translate(' + panX + 'px,' + panY + 'px) scale(' + zoom + ')');
+  zoomBtn.textContent = zoom > 1 ? ('🔍 ' + zoom.toFixed(1) + '×') : '🔍';
+}
+function toggleZoom() {
+  if (zoom > 1.05) { zoom = 1; panX = 0; panY = 0; }
+  else { zoom = 2; panX = 0; panY = 0; }
+  applyZoom();
+}
+document.addEventListener('fullscreenchange', () => { fitRotatedStage(); applyZoom(); });
+function updateRotLabel() {
+  rotBtn.textContent = isRotated ? '↺ 竖屏' : '↻ 横屏';
+}
+
+function fitRotatedStage() {
+  if (!isRotated) {
+    stage.style.width = '';
+    stage.style.height = '';
+    stage.classList.remove('rotated');
+    return;
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  stage.style.width = vh + 'px';
+  stage.style.height = vw + 'px';
+  stage.classList.add('rotated');
+}
+window.addEventListener('resize', () => {
+  if (isRotated && window.innerWidth > window.innerHeight) {
+    isRotated = false;
+    fitRotatedStage();
+    updateRotLabel();
+  } else if (isRotated) {
+    fitRotatedStage();
+  }
+});
+
+async function toggleRotate() {
+  if (!isRotated) {
+    try {
+      const el = document.documentElement;
+      if (!document.fullscreenElement && el.requestFullscreen) {
+        await el.requestFullscreen().catch(() => {});
+      }
+      if (screen.orientation && screen.orientation.lock) {
+        await screen.orientation.lock('landscape');
+        if (window.innerWidth > window.innerHeight) {
+          isRotated = false;
+          fitRotatedStage();
+          updateRotLabel();
+          return;
+        }
+      }
+    } catch (_) {}
+    isRotated = true;
+    fitRotatedStage();
+    updateRotLabel();
+  } else {
+    isRotated = false;
+    fitRotatedStage();
+    updateRotLabel();
+    try {
+      if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+    } catch (_) {}
+  }
+}
+
+async function toggleFullscreen() {
+  try {
+    const el = document.documentElement;
+    if (!document.fullscreenElement && el.requestFullscreen) {
+      await el.requestFullscreen();
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      await document.exitFullscreen();
+    } else if (!document.webkitFullscreenElement && el.webkitRequestFullscreen) {
+      el.webkitRequestFullscreen();
+    }
+  } catch (_) {}
+}
+
+async function login() {
+  errEl.textContent = '';
+  const r = await fetch('/api/login', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({password: pwdEl.value})
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.token) {
+    errEl.textContent = d.error || '登录失败';
+    return;
+  }
+  document.getElementById('login').style.display = 'none';
+  stage.style.display = 'flex';
+  tools.style.display = 'flex';
+  showBar('已连接 · 点击/拖拽操作，长按右键', true);
+  sessionToken = d.token;
+  startWS(d.token);
+}
+
+function btnName(b) { return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left'); }
+function mapCoords(clientX, clientY) {
+  const r = img.getBoundingClientRect();
+  if (isRotated) {
+    return {
+      x: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1))),
+      y: Math.max(0, Math.min(1, 1 - (clientX - r.left) / (r.width || 1)))
+    };
+  }
+  return {
+    x: Math.max(0, Math.min(1, (clientX - r.left) / (r.width || 1))),
+    y: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1)))
+  };
+}
+function norm(e) { return mapCoords(e.clientX, e.clientY); }
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function startWS(token) {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(proto + '://' + location.host + '/ws/rdp?token=' + encodeURIComponent(token));
+  ws.binaryType = 'blob';
+  ws.onmessage = e => {
+    const url = URL.createObjectURL(e.data);
+    img.src = url;
+    if (lastUrl) URL.revokeObjectURL(lastUrl);
+    lastUrl = url;
+  };
+  ws.onclose = () => {
+    showBar('连接已断开，刷新页面重试', false);
+  };
+}
+
+upBtn.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
+fileInput.addEventListener('change', () => {
+  const files = fileInput.files;
+  if (!files || !files.length) return;
+  if (!sessionToken) { showBar('请先登录后再上传', true); return; }
+  const fd = new FormData();
+  for (let i = 0; i < files.length; i++) fd.append('file', files[i]);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload?token=' + encodeURIComponent(sessionToken), true);
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) {
+      const pct = Math.round((e.loaded / e.total) * 100);
+      showBar('正在上传到下载目录... ' + pct + '%', false);
+    }
+  };
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+    if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+      const first = data.saved && data.saved[0];
+      const label = data.count === 1 && first
+        ? (first.split
+            ? ('已自动切片保存: ' + first.name + ' (' + (first.parts ? first.parts.length : 2) + ' 卷，见 .merge.txt)')
+            : ('已保存到下载目录: ' + first.name))
+        : ('已上传 ' + data.count + ' 个文件到下载目录');
+      showBar(label, true);
+    } else {
+      showBar('上传失败: ' + (data.error || ('HTTP ' + xhr.status)), true);
+    }
+  };
+  xhr.onerror = () => showBar('上传失败：网络异常或连接已断开', true);
+  showBar('正在准备上传...', false);
+  xhr.send(fd);
+});
+zoomBtn.addEventListener('click', toggleZoom);
+rotBtn.addEventListener('click', toggleRotate);
+fsBtn.addEventListener('click', toggleFullscreen);
+img.addEventListener('contextmenu', e => e.preventDefault());
+img.addEventListener('mousemove', e => { const p = norm(e); send({type:'move', x:p.x, y:p.y}); });
+img.addEventListener('mousedown', e => { img.focus(); const p = norm(e); send({type:'down', x:p.x, y:p.y, btn:btnName(e.button)}); });
+img.addEventListener('mouseup', e => { const p = norm(e); send({type:'up', x:p.x, y:p.y, btn:btnName(e.button)}); });
+img.addEventListener('wheel', e => { e.preventDefault(); send({type:'wheel', delta: e.deltaY < 0 ? 120 : -120}); }, {passive:false});
+function isLocalInput(el) {
+  return el === pwdEl || el === pasteText || el === kbInput;
+}
+function sendPasteText(txt) {
+  if (!txt || !ws || ws.readyState !== 1) return;
+  send({type:'paste', text: txt});
+  showBar('已发送到远程桌面 (' + txt.length + ' 字)', true);
+}
+pasteBtn.addEventListener('click', () => {
+  pasteModal.style.display = 'flex';
+  pasteText.value = '';
+  setTimeout(() => pasteText.focus(), 50);
+});
+pasteCancel.addEventListener('click', () => { pasteModal.style.display = 'none'; });
+pasteModal.addEventListener('click', e => { if (e.target === pasteModal) pasteModal.style.display = 'none'; });
+pasteSend.addEventListener('click', () => {
+  const txt = pasteText.value;
+  pasteModal.style.display = 'none';
+  sendPasteText(txt);
+});
+window.addEventListener('paste', e => {
+  if (isLocalInput(e.target) || !ws || ws.readyState !== 1) return;
+  const txt = (e.clipboardData || window.clipboardData).getData('text');
+  if (txt) {
+    e.preventDefault();
+    sendPasteText(txt);
+  }
+});
+window.addEventListener('keydown', e => {
+  if (isLocalInput(e.target) || pasteModal.style.display === 'flex') return;
+  if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === 'v') return;
+  if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keydown', vk: e.keyCode}); }
+});
+window.addEventListener('keyup', e => {
+  if (isLocalInput(e.target) || pasteModal.style.display === 'flex') return;
+  if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === 'v') return;
+  if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keyup', vk: e.keyCode}); }
+});
+
+kbBtn.addEventListener('click', () => { kbInput.focus(); });
+kbInput.addEventListener('input', () => {
+  const val = kbInput.value;
+  kbInput.value = '';
+  for (let i = 0; i < val.length; i++) {
+    const code = val.toUpperCase().charCodeAt(i);
+    if (code >= 32 && code <= 126) {
+      send({type:'keydown', vk: code});
+      send({type:'keyup', vk: code});
+    }
+  }
+});
+
+// Mobile touch support: 1-finger tap/double-tap/drag/long-press, 2-finger pinch zoom & pan
+let tTimer = null, tStart = null, tMoved = false, tLong = false, tDown = false;
+let pinchActive = false, pinchStartDist = 0, pinchStartZoom = 1, pinchMidX = 0, pinchMidY = 0;
+function tPoint(t) { return mapCoords(t.clientX, t.clientY); }
+function touchDist(a, b) { return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); }
+img.addEventListener('touchstart', e => {
+  if (e.touches.length === 2) {
+    e.preventDefault();
+    clearTimeout(tTimer);
+    if (tDown && tStart) { send({type:'up', x:tStart.p.x, y:tStart.p.y, btn:'left'}); tDown = false; }
+    tStart = null;
+    pinchActive = true;
+    pinchStartDist = touchDist(e.touches[0], e.touches[1]) || 1;
+    pinchStartZoom = zoom;
+    pinchMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    pinchMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    return;
+  }
+  if (e.touches.length !== 1 || pinchActive) return;
+  e.preventDefault();
+  const t = e.touches[0];
+  const p = tPoint(t);
+  tStart = {x: t.clientX, y: t.clientY, p};
+  tMoved = false; tLong = false; tDown = false;
+  send({type:'move', x:p.x, y:p.y});
+  clearTimeout(tTimer);
+  tTimer = setTimeout(() => {
+    if (!tMoved && !pinchActive) {
+      tLong = true;
+      send({type:'down', x:p.x, y:p.y, btn:'right'});
+      send({type:'up', x:p.x, y:p.y, btn:'right'});
+    }
+  }, 550);
+}, {passive:false});
+img.addEventListener('touchmove', e => {
+  if (pinchActive && e.touches.length === 2) {
+    e.preventDefault();
+    const d = touchDist(e.touches[0], e.touches[1]);
+    const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    const dx = mx - pinchMidX;
+    const dy = my - pinchMidY;
+    pinchMidX = mx;
+    pinchMidY = my;
+    zoom = pinchStartZoom * (d / (pinchStartDist || 1));
+    if (isRotated) { panX += dy; panY -= dx; }
+    else { panX += dx; panY += dy; }
+    applyZoom();
+    return;
+  }
+  if (e.touches.length !== 1 || !tStart || pinchActive) return;
+  e.preventDefault();
+  const t = e.touches[0];
+  const p = tPoint(t);
+  if (!tMoved && Math.hypot(t.clientX - tStart.x, t.clientY - tStart.y) > 10) {
+    tMoved = true;
+    clearTimeout(tTimer);
+    if (!tLong) {
+      tDown = true;
+      send({type:'down', x:tStart.p.x, y:tStart.p.y, btn:'left'});
+    }
+  }
+  if (tMoved && !tLong) send({type:'move', x:p.x, y:p.y});
+}, {passive:false});
+function endTouch(e) {
+  clearTimeout(tTimer);
+  if (pinchActive) {
+    if (!e.touches || e.touches.length === 0) pinchActive = false;
+    return;
+  }
+  if (!tStart) return;
+  const t = (e.changedTouches && e.changedTouches[0]) || null;
+  const p = t ? tPoint(t) : tStart.p;
+  if (!tLong) {
+    if (tDown) {
+      send({type:'up', x:p.x, y:p.y, btn:'left'});
+    } else if (!tMoved) {
+      send({type:'down', x:p.x, y:p.y, btn:'left'});
+      send({type:'up', x:p.x, y:p.y, btn:'left'});
+    }
+  }
+  tStart = null; tMoved = false; tLong = false; tDown = false;
+}
+img.addEventListener('touchend', e => { e.preventDefault(); endTouch(e); }, {passive:false});
+img.addEventListener('touchcancel', endTouch, {passive:false});
+
+document.getElementById('go').onclick = login;
+pwdEl.addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+</script>
+</body>
+</html>`

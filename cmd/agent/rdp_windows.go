@@ -51,6 +51,7 @@ const (
 
 var (
 	rdpUser32 = syscall.NewLazyDLL("user32.dll")
+	rdpKernel32 = syscall.NewLazyDLL("kernel32.dll")
 	rdpGdi32  = syscall.NewLazyDLL("gdi32.dll")
 
 	procGetSystemMetrics = rdpUser32.NewProc("GetSystemMetrics")

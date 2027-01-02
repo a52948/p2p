@@ -311,6 +311,7 @@ func (a *Agent) ensureWireGuardUp(virtualIP, subnet string) error {
 
 	log.Printf("[TUN] DF-5C P2P tunnel UP on %s (%s/%d, mtu=%d)", realName, virtualIP, prefixLen, defaultMTU)
 	a.maybeStartRemoteDesktop(virtualIP)
+	a.maybeStartLocalConsole(virtualIP)
 	return nil
 }
 
