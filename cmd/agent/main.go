@@ -831,6 +831,7 @@ func (a *Agent) punchLoop() {
 			ps.checkFallback()
 			ps.mu.RLock()
 			remoteSTUN := ps.remoteSTUN
+			lanCount := len(ps.lanAddrs)
 			directAddr := ps.directAddr
 			isDirect := ps.directAddr != nil && time.Since(ps.lastDirectSeen) < 25*time.Second
 			ps.mu.RUnlock()
@@ -842,7 +843,14 @@ func (a *Agent) punchLoop() {
 				a.sendPunchProbe(ps, directAddr)
 				continue
 			}
-			if remoteSTUN != nil {
+			if remoteSTUN != nil || lanCount > 0 {
+				if a.cfg.Debug {
+					stunStr := "none"
+					if remoteSTUN != nil {
+						stunStr = remoteSTUN.String()
+					}
+					log.Printf("[P2P-PUNCH] peer=%s stun=%s lan=%d", ps.id, stunStr, lanCount)
+				}
 				if sig != nil {
 					_ = sig.WriteJSON(proto.SignalMessage{Type: proto.MsgPunch, TargetID: ps.id})
 				}

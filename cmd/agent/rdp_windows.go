@@ -59,6 +59,14 @@ var (
 	procSetCursorPos     = rdpUser32.NewProc("SetCursorPos")
 	procMouseEvent       = rdpUser32.NewProc("mouse_event")
 	procKeybdEvent         = rdpUser32.NewProc("keybd_event")
+	procOpenClipboard      = rdpUser32.NewProc("OpenClipboard")
+	procCloseClipboard     = rdpUser32.NewProc("CloseClipboard")
+	procEmptyClipboard     = rdpUser32.NewProc("EmptyClipboard")
+	procSetClipboardData   = rdpUser32.NewProc("SetClipboardData")
+	procGlobalAlloc        = rdpKernel32.NewProc("GlobalAlloc")
+	procGlobalLock         = rdpKernel32.NewProc("GlobalLock")
+	procGlobalUnlock       = rdpKernel32.NewProc("GlobalUnlock")
+	procGlobalFree         = rdpKernel32.NewProc("GlobalFree")
 	procSetProcessDPIAware = rdpUser32.NewProc("SetProcessDPIAware")
 	rdpDPIOnce             sync.Once
 
@@ -336,6 +344,7 @@ type rdpInputEvent struct {
 	Btn   string  `json:"btn"`
 	Delta int32   `json:"delta"`
 	VK    uint32  `json:"vk"`
+	Text  string  `json:"text,omitempty"`
 }
 
 func captureScreenJPEG(quality int) ([]byte, error) {
@@ -472,7 +481,63 @@ func applyInputEvent(ev rdpInputEvent) {
 		if ev.VK > 0 && ev.VK < 256 {
 			procKeybdEvent.Call(uintptr(ev.VK), 0, keyEventKeyUp, 0)
 		}
+	case "paste":
+		if ev.Text != "" {
+			if err := setWindowsClipboardText(ev.Text); err != nil {
+				log.Printf("[RDP] clipboard error: %v", err)
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+			const vkControl = 0x11
+			const vkV = 0x56
+			procKeybdEvent.Call(vkControl, 0, 0, 0)
+			procKeybdEvent.Call(vkV, 0, 0, 0)
+			procKeybdEvent.Call(vkV, 0, keyEventKeyUp, 0)
+			procKeybdEvent.Call(vkControl, 0, keyEventKeyUp, 0)
+		}
 	}
+}
+
+func setWindowsClipboardText(text string) error {
+	utf16, err := syscall.UTF16FromString(text)
+	if err != nil {
+		return err
+	}
+	const gmemMoveable = 0x0002
+	const cfUnicodeText = 13
+	byteLen := uintptr(len(utf16) * 2)
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, byteLen)
+	if hMem == 0 {
+		return fmt.Errorf("GlobalAlloc failed")
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		procGlobalFree.Call(hMem)
+		return fmt.Errorf("GlobalLock failed")
+	}
+	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(utf16))
+	copy(dst, utf16)
+	procGlobalUnlock.Call(hMem)
+
+	opened := false
+	for i := 0; i < 5; i++ {
+		if r, _, _ := procOpenClipboard.Call(0); r != 0 {
+			opened = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !opened {
+		procGlobalFree.Call(hMem)
+		return fmt.Errorf("OpenClipboard failed")
+	}
+	defer procCloseClipboard.Call()
+	procEmptyClipboard.Call()
+	if r, _, _ := procSetClipboardData.Call(cfUnicodeText, hMem); r == 0 {
+		procGlobalFree.Call(hMem)
+		return fmt.Errorf("SetClipboardData failed")
+	}
+	return nil
 }
 
 func writeWSFrame(w io.Writer, opcode byte, payload []byte) error {
@@ -573,6 +638,12 @@ const rdpViewerHTML = `<!doctype html>
   #kbInput{position:fixed;opacity:0;width:1px;height:1px;top:-100px;left:-100px}
   #bar{position:fixed;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(15,23,42,.82);border:1px solid #334155;border-radius:999px;padding:4px 12px;font-size:12px;color:#cbd5e1;display:none;z-index:10;transition:opacity .35s;pointer-events:none;white-space:nowrap}
   #bar.fade{opacity:0}
+  #pasteModal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(2,6,23,.68);z-index:20;padding:16px}
+  #pasteBox{width:min(420px,100%);background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+  #pasteBox textarea{width:100%;height:120px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:14px;outline:none;resize:vertical;font-family:inherit}
+  #pasteActs{display:flex;gap:8px;margin-top:10px}
+  #pasteActs button{margin:0}
+  #pasteCancel{background:#334155}
 </style>
 </head>
 <body>
@@ -588,13 +659,26 @@ const rdpViewerHTML = `<!doctype html>
 <div id="bar">已连接 · 点击/拖拽操作，长按右键</div>
 <div id="tools">
   <button id="rotBtn" type="button" title="横屏/竖屏切换">↻ 横屏</button>
+  <button id="zoomBtn" type="button" title="放大/还原 (1×/2×)">🔍</button>
   <button id="fsBtn" type="button" title="全屏">⛶</button>
   <button id="upBtn" type="button" title="上传文件到被控端下载目录">↑</button>
+  <button id="pasteBtn" type="button" title="发送/粘贴文本到远程桌面">📋</button>
   <button id="kbBtn" type="button" title="软键盘">⌨</button>
 </div>
 <input id="fileInput" type="file" multiple style="display:none">
 <input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off">
 <div id="stage"><img id="screen" tabindex="0" draggable="false" alt=""></div>
+<div id="pasteModal">
+  <div id="pasteBox">
+    <h2 style="margin:0 0 6px;font-size:16px">发送 / 粘贴文本到远程桌面</h2>
+    <p style="margin:0 0 10px;font-size:12px;color:#94a3b8">粘贴中文、密码或命令后，将写入被控端剪贴板并自动执行 Ctrl+V</p>
+    <textarea id="pasteText" placeholder="在此长按粘贴或输入文本..."></textarea>
+    <div id="pasteActs">
+      <button id="pasteSend" type="button">发送并粘贴</button>
+      <button id="pasteCancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
 <script>
 const pwdEl = document.getElementById('pwd');
 const errEl = document.getElementById('err');
@@ -603,12 +687,18 @@ const img = document.getElementById('screen');
 const bar = document.getElementById('bar');
 const tools = document.getElementById('tools');
 const rotBtn = document.getElementById('rotBtn');
+const zoomBtn = document.getElementById('zoomBtn');
 const fsBtn = document.getElementById('fsBtn');
 const kbBtn = document.getElementById('kbBtn');
 const upBtn = document.getElementById('upBtn');
 const fileInput = document.getElementById('fileInput');
+const pasteBtn = document.getElementById('pasteBtn');
+const pasteModal = document.getElementById('pasteModal');
+const pasteText = document.getElementById('pasteText');
+const pasteSend = document.getElementById('pasteSend');
+const pasteCancel = document.getElementById('pasteCancel');
 const kbInput = document.getElementById('kbInput');
-let ws = null, lastUrl = null, isRotated = false, barTimer = null, sessionToken = '';
+let ws = null, lastUrl = null, isRotated = false, barTimer = null, sessionToken = '', zoom = 1, panX = 0, panY = 0;
 
 function showBar(msg, autoFade) {
   bar.textContent = msg;
@@ -618,6 +708,27 @@ function showBar(msg, autoFade) {
   if (autoFade) barTimer = setTimeout(() => bar.classList.add('fade'), 3500);
 }
 
+function applyZoom() {
+  zoom = Math.max(1, Math.min(3, zoom));
+  if (zoom <= 1.02) {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+  } else {
+    const maxX = (stage.clientWidth * (zoom - 1)) / 2;
+    const maxY = (stage.clientHeight * (zoom - 1)) / 2;
+    panX = Math.max(-maxX, Math.min(maxX, panX));
+    panY = Math.max(-maxY, Math.min(maxY, panY));
+  }
+  img.style.transform = zoom === 1 ? '' : ('translate(' + panX + 'px,' + panY + 'px) scale(' + zoom + ')');
+  zoomBtn.textContent = zoom > 1 ? ('🔍 ' + zoom.toFixed(1) + '×') : '🔍';
+}
+function toggleZoom() {
+  if (zoom > 1.05) { zoom = 1; panX = 0; panY = 0; }
+  else { zoom = 2; panX = 0; panY = 0; }
+  applyZoom();
+}
+document.addEventListener('fullscreenchange', () => { fitRotatedStage(); applyZoom(); });
 function updateRotLabel() {
   rotBtn.textContent = isRotated ? '↺ 竖屏' : '↻ 横屏';
 }
@@ -774,6 +885,7 @@ fileInput.addEventListener('change', () => {
   showBar('正在准备上传...', false);
   xhr.send(fd);
 });
+zoomBtn.addEventListener('click', toggleZoom);
 rotBtn.addEventListener('click', toggleRotate);
 fsBtn.addEventListener('click', toggleFullscreen);
 img.addEventListener('contextmenu', e => e.preventDefault());
@@ -781,8 +893,44 @@ img.addEventListener('mousemove', e => { const p = norm(e); send({type:'move', x
 img.addEventListener('mousedown', e => { img.focus(); const p = norm(e); send({type:'down', x:p.x, y:p.y, btn:btnName(e.button)}); });
 img.addEventListener('mouseup', e => { const p = norm(e); send({type:'up', x:p.x, y:p.y, btn:btnName(e.button)}); });
 img.addEventListener('wheel', e => { e.preventDefault(); send({type:'wheel', delta: e.deltaY < 0 ? 120 : -120}); }, {passive:false});
-window.addEventListener('keydown', e => { if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keydown', vk: e.keyCode}); } });
-window.addEventListener('keyup', e => { if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keyup', vk: e.keyCode}); } });
+function isLocalInput(el) {
+  return el === pwdEl || el === pasteText || el === kbInput;
+}
+function sendPasteText(txt) {
+  if (!txt || !ws || ws.readyState !== 1) return;
+  send({type:'paste', text: txt});
+  showBar('已发送到远程桌面 (' + txt.length + ' 字)', true);
+}
+pasteBtn.addEventListener('click', () => {
+  pasteModal.style.display = 'flex';
+  pasteText.value = '';
+  setTimeout(() => pasteText.focus(), 50);
+});
+pasteCancel.addEventListener('click', () => { pasteModal.style.display = 'none'; });
+pasteModal.addEventListener('click', e => { if (e.target === pasteModal) pasteModal.style.display = 'none'; });
+pasteSend.addEventListener('click', () => {
+  const txt = pasteText.value;
+  pasteModal.style.display = 'none';
+  sendPasteText(txt);
+});
+window.addEventListener('paste', e => {
+  if (isLocalInput(e.target) || !ws || ws.readyState !== 1) return;
+  const txt = (e.clipboardData || window.clipboardData).getData('text');
+  if (txt) {
+    e.preventDefault();
+    sendPasteText(txt);
+  }
+});
+window.addEventListener('keydown', e => {
+  if (isLocalInput(e.target) || pasteModal.style.display === 'flex') return;
+  if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === 'v') return;
+  if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keydown', vk: e.keyCode}); }
+});
+window.addEventListener('keyup', e => {
+  if (isLocalInput(e.target) || pasteModal.style.display === 'flex') return;
+  if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === 'v') return;
+  if (ws && ws.readyState === 1) { e.preventDefault(); send({type:'keyup', vk: e.keyCode}); }
+});
 
 kbBtn.addEventListener('click', () => { kbInput.focus(); });
 kbInput.addEventListener('input', () => {
@@ -797,11 +945,25 @@ kbInput.addEventListener('input', () => {
   }
 });
 
-// Mobile touch support: tap=left click, drag=left drag, long press=right click
+// Mobile touch support: 1-finger tap/double-tap/drag/long-press, 2-finger pinch zoom & pan
 let tTimer = null, tStart = null, tMoved = false, tLong = false, tDown = false;
+let pinchActive = false, pinchStartDist = 0, pinchStartZoom = 1, pinchMidX = 0, pinchMidY = 0;
 function tPoint(t) { return mapCoords(t.clientX, t.clientY); }
+function touchDist(a, b) { return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); }
 img.addEventListener('touchstart', e => {
-  if (e.touches.length !== 1) return;
+  if (e.touches.length === 2) {
+    e.preventDefault();
+    clearTimeout(tTimer);
+    if (tDown && tStart) { send({type:'up', x:tStart.p.x, y:tStart.p.y, btn:'left'}); tDown = false; }
+    tStart = null;
+    pinchActive = true;
+    pinchStartDist = touchDist(e.touches[0], e.touches[1]) || 1;
+    pinchStartZoom = zoom;
+    pinchMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    pinchMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    return;
+  }
+  if (e.touches.length !== 1 || pinchActive) return;
   e.preventDefault();
   const t = e.touches[0];
   const p = tPoint(t);
@@ -810,7 +972,7 @@ img.addEventListener('touchstart', e => {
   send({type:'move', x:p.x, y:p.y});
   clearTimeout(tTimer);
   tTimer = setTimeout(() => {
-    if (!tMoved) {
+    if (!tMoved && !pinchActive) {
       tLong = true;
       send({type:'down', x:p.x, y:p.y, btn:'right'});
       send({type:'up', x:p.x, y:p.y, btn:'right'});
@@ -818,7 +980,22 @@ img.addEventListener('touchstart', e => {
   }, 550);
 }, {passive:false});
 img.addEventListener('touchmove', e => {
-  if (e.touches.length !== 1 || !tStart) return;
+  if (pinchActive && e.touches.length === 2) {
+    e.preventDefault();
+    const d = touchDist(e.touches[0], e.touches[1]);
+    const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    const dx = mx - pinchMidX;
+    const dy = my - pinchMidY;
+    pinchMidX = mx;
+    pinchMidY = my;
+    zoom = pinchStartZoom * (d / (pinchStartDist || 1));
+    if (isRotated) { panX += dy; panY -= dx; }
+    else { panX += dx; panY += dy; }
+    applyZoom();
+    return;
+  }
+  if (e.touches.length !== 1 || !tStart || pinchActive) return;
   e.preventDefault();
   const t = e.touches[0];
   const p = tPoint(t);
@@ -834,6 +1011,10 @@ img.addEventListener('touchmove', e => {
 }, {passive:false});
 function endTouch(e) {
   clearTimeout(tTimer);
+  if (pinchActive) {
+    if (!e.touches || e.touches.length === 0) pinchActive = false;
+    return;
+  }
   if (!tStart) return;
   const t = (e.changedTouches && e.changedTouches[0]) || null;
   const p = t ? tPoint(t) : tStart.p;

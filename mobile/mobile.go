@@ -722,6 +722,8 @@ func (e *engine) punchLoop() {
 				ps.checkFallback(e.logf)
 				ps.mu.RLock()
 				remoteSTUN := ps.remoteSTUN
+				lanCopy := make([]*net.UDPAddr, len(ps.lanAddrs))
+				copy(lanCopy, ps.lanAddrs)
 				directAddr := ps.directAddr
 				isDirect := ps.directAddr != nil && time.Since(ps.lastDirectSeen) < 25*time.Second
 				ps.mu.RUnlock()
@@ -729,16 +731,23 @@ func (e *engine) punchLoop() {
 					e.sendPunchProbe(ps, directAddr)
 					continue
 				}
-				if remoteSTUN != nil {
+				if remoteSTUN != nil || len(lanCopy) > 0 {
 					if sig != nil {
 						_ = sig.WriteJSON(proto.SignalMessage{Type: proto.MsgPunch, TargetID: ps.id})
 					}
-					go func(p *peerState, target *net.UDPAddr) {
+					go func(p *peerState, stun *net.UDPAddr, lans []*net.UDPAddr) {
+						targets := make([]*net.UDPAddr, 0, len(lans)+1)
+						targets = append(targets, lans...)
+						if stun != nil {
+							targets = append(targets, stun)
+						}
 						for i := 0; i < 4 && !e.isStopped(); i++ {
-							e.sendPunchProbe(p, target)
+							for _, t := range targets {
+								e.sendPunchProbe(p, t)
+							}
 							time.Sleep(150 * time.Millisecond)
 						}
-					}(ps, remoteSTUN)
+					}(ps, remoteSTUN, lanCopy)
 				}
 			}
 		}
