@@ -75,9 +75,9 @@ p2p-wg-https/
 - `p2p-server-linux-amd64` / `p2p-server-linux-arm64`（服务端）
 - `p2p-agent-linux-amd64` / `p2p-agent-linux-arm64`（Linux 客户端）
 - `p2p-agent-darwin-amd64` / `p2p-agent-darwin-arm64`（macOS 命令行客户端，分别对应 Intel / Apple Silicon）
-- `p2p-wg-vpn-windows-amd64.zip` / `p2p-wg-vpn-windows-x86.zip`（Windows 10/11 64 位 / 32 位版）
-- `p2p-wg-vpn-windows7-amd64.zip` / `p2p-wg-vpn-windows7-x86.zip`（Windows 7 SP1 64 位 / 32 位兼容版：Go 1.20 编译内核 + `p2p-agent-gui.exe` + 对应位数 `wintun.dll`）
-- `p2p-wg-vpn-android.apk`（安卓客户端）
+- `df5c-p2p-windows-amd64.zip` / `df5c-p2p-windows-x86.zip`（Windows 10/11 64 位 / 32 位版）
+- `df5c-p2p-windows7-amd64.zip` / `df5c-p2p-windows7-x86.zip`（Windows 7 SP1 64 位 / 32 位兼容版：Go 1.20 编译内核 + `p2p-agent-gui.exe` + 对应位数 `wintun.dll`）
+- `df5c-p2p-android.apk`（安卓客户端）
 
 ## Go 服务端运行与 Nginx 反代
 
@@ -122,7 +122,7 @@ server {
 
 ## Windows 7 SP1 兼容版使用说明
 
-主线版内核使用 Go 1.26 编译，仅支持 Windows 10 / 11（及 Win8/8.1）。**Windows 7 SP1 请按系统位数下载 Release 中的 `p2p-wg-vpn-windows7-amd64.zip`（64 位）或 `p2p-wg-vpn-windows7-x86.zip`（32 位）**（独立使用 Go 1.20 编译内核）。
+主线版内核使用 Go 1.26 编译，仅支持 Windows 10 / 11（及 Win8/8.1）。**Windows 7 SP1 请按系统位数下载 Release 中的 `df5c-p2p-windows7-amd64.zip`（64 位）或 `df5c-p2p-windows7-x86.zip`（32 位）**（独立使用 Go 1.20 编译内核）。
 
 使用前请**按顺序**安装以下微软官方前置补丁与运行库（缺一不可，安装补丁后建议重启一次电脑）：
 

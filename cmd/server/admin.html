@@ -192,7 +192,7 @@
         <div class="field"><label>本机 Node ID</label><input id="gNode" value="node-a"></div>
         <div class="field"><label>节点 Token</label><input id="gToken" placeholder="输入服务端配置的节点 Token"></div>
         <div class="field"><label>混淆 PSK (obfs_psk)</label><input id="gPsk" value="change-me-strong-obfuscation-psk"></div>
-        <div class="field"><label>虚拟网卡名称 (tun_name)</label><input id="gTun" value="p2pwg0"></div>
+        <div class="field"><label>虚拟网卡名称 (tun_name)</label><input id="gTun" value="df5cp2p0"></div>
       </div>
 
       <div class="row-between">
@@ -382,7 +382,7 @@
         node_id: $("gNode").value.trim() || "node-a",
         token: $("gToken").value.trim(),
         obfs_psk: $("gPsk").value.trim() || "change-me-strong-obfuscation-psk",
-        tun_name: $("gTun").value.trim() || "p2pwg0",
+        tun_name: $("gTun").value.trim() || "df5cp2p0",
         udp_bind_addr: "0.0.0.0:0",
         stun_servers: [
           "stun.miwifi.com:3478",

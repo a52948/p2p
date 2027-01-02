@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	defaultTUNName = "p2pwg0"
+	defaultTUNName = "df5cp2p0"
 	defaultMTU     = 1280
 )
 
@@ -284,7 +284,7 @@ func (a *Agent) ensureWireGuardUp(virtualIP, subnet string) error {
 	if a.cfg.Debug {
 		logLevel = device.LogLevelVerbose
 	}
-	logger := device.NewLogger(logLevel, "[WG] ")
+	logger := device.NewLogger(logLevel, "[TUN] ")
 	wgDev := device.NewDevice(tunDev, a.bind, logger)
 
 	privHex, err := wgkey.Base64ToHex(a.keys.PrivateKeyBase64)
@@ -306,7 +306,7 @@ func (a *Agent) ensureWireGuardUp(virtualIP, subnet string) error {
 	a.wgDev = wgDev
 	a.mu.Unlock()
 
-	log.Printf("[WG] embedded WireGuard UP on %s (%s/%d, mtu=%d)", realName, virtualIP, prefixLen, defaultMTU)
+	log.Printf("[TUN] DF-5C P2P tunnel UP on %s (%s/%d, mtu=%d)", realName, virtualIP, prefixLen, defaultMTU)
 	return nil
 }
 
@@ -379,13 +379,13 @@ func (a *Agent) syncPeers(infos []proto.PeerInfo) {
 
 	if wgDev == nil && ipcBuf.Len() > 0 {
 		if a.cfg.Debug {
-			log.Printf("[WG] warning: wgDev not initialized yet, skipping peer sync")
+			log.Printf("[TUN] warning: tunnel not initialized yet, skipping peer sync")
 		}
 	} else if wgDev != nil && ipcBuf.Len() > 0 {
 		if err := wgDev.IpcSet(ipcBuf.String()); err != nil {
-			log.Printf("[WG] IpcSet peers error: %v", err)
+			log.Printf("[TUN] IpcSet peers error: %v", err)
 		} else if a.cfg.Debug {
-			log.Printf("[WG] synced %d peer(s) to embedded WireGuard", len(infos)-1)
+			log.Printf("[TUN] synced %d peer(s)", len(infos)-1)
 		}
 	}
 }
@@ -1012,7 +1012,7 @@ func (a *Agent) signalLoop() {
 			case proto.MsgWelcome:
 				if msg.VirtualIP != "" {
 					if err := a.ensureWireGuardUp(msg.VirtualIP, msg.Subnet); err != nil {
-						log.Printf("[WG] init error: %v", err)
+						log.Printf("[TUN] init error: %v", err)
 					}
 				}
 			case proto.MsgPeers:
@@ -1137,7 +1137,7 @@ func (a *Agent) relayLoop() {
 func main() {
 	cfgPath := flag.String("config", "agent.json", "path to agent JSON config file")
 	modeFlag := flag.String("mode", "", "connection mode: p2p (default) or relay")
-	debugFlag := flag.Bool("debug", false, "enable verbose WireGuard handshake and P2P debug logs")
+	debugFlag := flag.Bool("debug", false, "enable verbose tunnel handshake and P2P debug logs")
 	noPrompt := flag.Bool("no-prompt", false, "skip interactive systemd autostart prompt on Linux")
 	flag.Parse()
 
@@ -1164,6 +1164,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("init agent: %v", err)
 	}
-	log.Printf("p2p-wg-https embedded WireGuard agent started (node=%s network=%s server=%s)", cfg.NodeID, cfg.Network, cfg.ServerURL)
+	log.Printf("DF-5C P2P agent started (node=%s network=%s server=%s)", cfg.NodeID, cfg.Network, cfg.ServerURL)
 	agent.Run()
 }

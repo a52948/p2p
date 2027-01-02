@@ -250,7 +250,7 @@ func AttachTunFD(fd int32) error {
 		return fmt.Errorf("CreateUnmonitoredTUNFromFD: %w", err)
 	}
 
-	logger := device.NewLogger(device.LogLevelError, "[WG] ")
+	logger := device.NewLogger(device.LogLevelError, "[TUN] ")
 	wgDev := device.NewDevice(tunDev, e.bind, logger)
 
 	privHex, err := wgkey.Base64ToHex(e.keys.PrivateKeyBase64)
@@ -274,7 +274,7 @@ func AttachTunFD(fd int32) error {
 	vip := e.virtualIP
 	e.mu.Unlock()
 
-	e.logf("[WG] embedded WireGuard UP (vip=%s)", vip)
+	e.logf("[TUN] DF-5C P2P tunnel UP (vip=%s)", vip)
 	if len(cached) > 0 {
 		e.syncPeers(cached)
 	}
@@ -431,7 +431,7 @@ func (e *engine) syncPeers(infos []proto.PeerInfo) {
 
 	if wgDev != nil && ipcBuf.Len() > 0 {
 		if err := wgDev.IpcSet(ipcBuf.String()); err != nil {
-			e.logf("[WG] IpcSet peers error: %v", err)
+			e.logf("[TUN] IpcSet peers error: %v", err)
 		}
 	}
 }

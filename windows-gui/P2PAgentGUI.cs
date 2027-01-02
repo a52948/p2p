@@ -20,7 +20,7 @@ using System.Windows.Forms;
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
 
-namespace P2PWGAgentGUI
+namespace DF5CP2PGUI
 {
     static class Program
     {
@@ -2193,7 +2193,7 @@ namespace P2PWGAgentGUI
             string nodeId = txtNodeId.Text.Trim();
             string token = txtToken.Text.Trim();
             string psk = txtPsk.Text.Trim();
-            string tunName = string.IsNullOrWhiteSpace(txtTunName.Text) ? "p2pwg0" : txtTunName.Text.Trim();
+            string tunName = string.IsNullOrWhiteSpace(txtTunName.Text) ? "df5cp2p0" : txtTunName.Text.Trim();
 
             var sb = new StringBuilder();
             sb.AppendLine("{");
@@ -2230,7 +2230,7 @@ namespace P2PWGAgentGUI
             txtServerUrl.Text = "https://vpn.example.com";
             txtNetwork.Text = "my-lan";
             txtNodeId.Text = "win-" + Guid.NewGuid().ToString("N").Substring(0, 6);
-            txtTunName.Text = "p2pwg0";
+            txtTunName.Text = "df5cp2p0";
 
             if (!File.Exists(configPath)) return;
             try
