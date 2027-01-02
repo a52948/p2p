@@ -102,6 +102,7 @@ namespace DF5CP2PGUI
         private long statRttMs = -1;
         private double statLossPct = 0;
         private int statOnlinePeers = 0;
+        private string myVirtualIp = "";
         private bool statRunning = false;
 
         private sealed class DoubleBufferedPanel : Panel
@@ -283,11 +284,26 @@ namespace DF5CP2PGUI
             {
                 Text = "● 状态：未连接",
                 Dock = DockStyle.Right,
-                Width = 150,
+                Width = 260,
                 Padding = new Padding(0, 0, 10, 0),
                 TextAlign = ContentAlignment.MiddleRight,
                 Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-                ForeColor = Color.FromArgb(100, 116, 139)
+                ForeColor = Color.FromArgb(100, 116, 139),
+                Cursor = Cursors.Hand
+            };
+            var ttStatus = new ToolTip();
+            ttStatus.SetToolTip(lblStatus, "点击复制本机虚拟 IP");
+            lblStatus.Click += (s, e) =>
+            {
+                if (!string.IsNullOrEmpty(myVirtualIp))
+                {
+                    try
+                    {
+                        Clipboard.SetText(myVirtualIp);
+                        AppendLog("[GUI] 已复制本机虚拟 IP: " + myVirtualIp);
+                    }
+                    catch { }
+                }
             };
 
             btnAbout = new Button
@@ -1077,7 +1093,7 @@ namespace DF5CP2PGUI
             statRunning = running;
             if (running)
             {
-                lblStatus.Text = "● 状态：运行中";
+                lblStatus.Text = string.IsNullOrEmpty(myVirtualIp) ? "● 状态：运行中" : ("● 运行中 · " + myVirtualIp);
                 lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
                 btnToggle.Text = "断开 VPN";
                 btnToggle.BackColor = Color.FromArgb(220, 38, 38);
@@ -1091,6 +1107,7 @@ namespace DF5CP2PGUI
                 statRttMs = -1;
                 statLossPct = 0;
                 statOnlinePeers = 0;
+                myVirtualIp = "";
                 lblStatus.Text = "● 状态：未连接";
                 lblStatus.ForeColor = Color.FromArgb(100, 116, 139);
                 btnToggle.Text = "连接 VPN";
@@ -1133,6 +1150,19 @@ namespace DF5CP2PGUI
                 SafeInvoke(() => UpdateStats(json));
                 return;
             }
+            var vipMatch = Regex.Match(line, @"tunnel UP on [^\(]+\(([^/,\s]+)");
+            if (vipMatch.Success)
+            {
+                string vip = vipMatch.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(vip))
+                {
+                    SafeInvoke(() =>
+                    {
+                        myVirtualIp = vip;
+                        if (statRunning) lblStatus.Text = "● 运行中 · " + myVirtualIp;
+                    });
+                }
+            }
             AppendLog(line);
         }
 
@@ -1148,6 +1178,12 @@ namespace DF5CP2PGUI
             if (statLossPct < 0) statLossPct = 0;
             if (statLossPct > 100) statLossPct = 100;
             statOnlinePeers = (int)ExtractJsonDouble(json, "online_peers", 0);
+            string vipFromStats = ExtractJsonString(json, "virtual_ip", "");
+            if (!string.IsNullOrEmpty(vipFromStats) && vipFromStats != myVirtualIp)
+            {
+                myVirtualIp = vipFromStats;
+                lblStatus.Text = "● 运行中 · " + myVirtualIp;
+            }
 
             txSpeedHist.Add(statTxBps);
             rxSpeedHist.Add(statRxBps);

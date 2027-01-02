@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etPsk: EditText
     private lateinit var btnToggle: Button
     private lateinit var tvStatus: TextView
+    private var myVirtualIp: String = ""
     private lateinit var tvPeerCount: TextView
     private lateinit var etExtraPorts: EditText
     private lateinit var btnPortHistory: Button
@@ -83,6 +84,13 @@ class MainActivity : AppCompatActivity() {
         etPsk = findViewById(R.id.etPsk)
         btnToggle = findViewById(R.id.btnToggle)
         tvStatus = findViewById(R.id.tvStatus)
+        tvStatus.setOnClickListener {
+            if (myVirtualIp.isNotEmpty()) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("virtual_ip", myVirtualIp))
+                Toast.makeText(this, "已复制本机 IP: $myVirtualIp", Toast.LENGTH_SHORT).show()
+            }
+        }
         tvPeerCount = findViewById(R.id.tvPeerCount)
         etExtraPorts = findViewById(R.id.etExtraPorts)
         btnPortHistory = findViewById(R.id.btnPortHistory)
@@ -139,6 +147,11 @@ class MainActivity : AppCompatActivity() {
                         val rttMs = obj.optLong("rtt_ms", -1L)
                         val lossPct = obj.optDouble("loss_pct", 0.0)
                         val online = obj.optInt("online_peers", 0)
+                        val vip = obj.optString("virtual_ip", "")
+                        if (vip.isNotEmpty() && vip != myVirtualIp) {
+                            myVirtualIp = vip
+                            tvStatus.text = "状态：已连接 · $myVirtualIp"
+                        }
                         cardSpeed.update(txBps, rxBps, true)
                         cardQuality.update(online > 0 && rttMs >= 0L, rttMs, lossPct)
                         cardTraffic.update(txTotal, rxTotal)
@@ -167,6 +180,7 @@ class MainActivity : AppCompatActivity() {
                     action = P2PVpnService.ACTION_STOP
                 }
                 startService(stopIntent)
+                myVirtualIp = ""
                 tvStatus.text = "状态：已断开"
                 tvStatus.setTextColor(Color.parseColor("#64748B"))
                 btnToggle.text = "连接"
@@ -373,7 +387,10 @@ class MainActivity : AppCompatActivity() {
         btnToggle.backgroundTintList = android.content.res.ColorStateList.valueOf(
             Color.parseColor(if (running) "#DC2626" else "#2563EB")
         )
-        tvStatus.text = if (running) "状态：已连接" else "状态：未连接"
+        if (!running) myVirtualIp = ""
+        tvStatus.text = if (running) {
+            if (myVirtualIp.isNotEmpty()) "状态：已连接 · $myVirtualIp" else "状态：已连接"
+        } else "状态：未连接"
         tvStatus.setTextColor(Color.parseColor(if (running) "#16A34A" else "#64748B"))
     }
 

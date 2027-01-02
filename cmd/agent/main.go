@@ -500,6 +500,7 @@ type agentStats struct {
 	RTTMs       int64   `json:"rtt_ms"`
 	LossPct     float64 `json:"loss_pct"`
 	OnlinePeers int     `json:"online_peers"`
+	VirtualIP   string  `json:"virtual_ip,omitempty"`
 }
 
 func (a *Agent) statsLoop() {
@@ -542,6 +543,7 @@ func (a *Agent) statsLoop() {
 
 		a.mu.RLock()
 		online := len(a.peers)
+		myVIP := a.virtualIP
 		a.mu.RUnlock()
 
 		rtt := a.lastRTTMs.Load()
@@ -557,6 +559,7 @@ func (a *Agent) statsLoop() {
 			RTTMs:       rtt,
 			LossPct:     lossPct,
 			OnlinePeers: online,
+			VirtualIP:   myVIP,
 		}
 		if b, err := json.Marshal(s); err == nil {
 			log.Printf("[STATS] %s", string(b))
@@ -1080,8 +1083,8 @@ func (a *Agent) relayLoop() {
 		}
 		conn, err := ws.Dial(relayURL, headers, a.tlsConfig(), 10*time.Second)
 		if err != nil {
-			log.Printf("[RELAY] connect failed: %v (retry in 3s)", err)
-			time.Sleep(3 * time.Second)
+			log.Printf("[RELAY] connect failed: %v (retry in 1s)", err)
+			time.Sleep(1 * time.Second)
 			continue
 		}
 
@@ -1092,7 +1095,7 @@ func (a *Agent) relayLoop() {
 
 		done := make(chan struct{})
 		go func() {
-			t := time.NewTicker(25 * time.Second)
+			t := time.NewTicker(10 * time.Second)
 			defer t.Stop()
 			for {
 				select {
@@ -1105,7 +1108,7 @@ func (a *Agent) relayLoop() {
 		}()
 
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 			op, data, err := conn.ReadMessage()
 			if err != nil {
 				log.Printf("[RELAY] disconnected: %v", err)

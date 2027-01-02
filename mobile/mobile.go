@@ -907,7 +907,7 @@ func (e *engine) relayLoop() {
 
 		done := make(chan struct{})
 		go func() {
-			t := time.NewTicker(25 * time.Second)
+			t := time.NewTicker(10 * time.Second)
 			defer t.Stop()
 			for {
 				select {
@@ -922,7 +922,7 @@ func (e *engine) relayLoop() {
 		}()
 
 		for !e.isStopped() {
-			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 			op, data, err := conn.ReadMessage()
 			if err != nil {
 				break
@@ -955,7 +955,7 @@ func (e *engine) relayLoop() {
 		e.mu.Unlock()
 		if !e.isStopped() {
 			e.logf("[RELAY] disconnected, retrying...")
-			time.Sleep(3 * time.Second)
+			time.Sleep(1 * time.Second)
 		}
 	}
 }
@@ -1029,6 +1029,7 @@ func (e *engine) statsLoop() {
 		RTTMs       int64   `json:"rtt_ms"`
 		LossPct     float64 `json:"loss_pct"`
 		OnlinePeers int     `json:"online_peers"`
+		VirtualIP   string  `json:"virtual_ip,omitempty"`
 	}
 	for {
 		select {
@@ -1070,6 +1071,7 @@ func (e *engine) statsLoop() {
 
 			e.mu.RLock()
 			online := len(e.peers)
+			myVIP := e.virtualIP
 			e.mu.RUnlock()
 
 			rtt := e.lastRTTMs.Load()
@@ -1085,6 +1087,7 @@ func (e *engine) statsLoop() {
 				RTTMs:       rtt,
 				LossPct:     lossPct,
 				OnlinePeers: online,
+				VirtualIP:   myVIP,
 			}); err == nil {
 				e.logf("[STATS] %s", string(b))
 			}
