@@ -1,0 +1,11 @@
+.git
+.github
+android
+windows-gui
+mobile
+docs
+cloudflare-worker
+dist
+*.zip
+*.apk
+*.exe

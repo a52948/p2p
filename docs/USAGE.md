@@ -13,6 +13,22 @@
 - **离线邻居与旧密钥自动清理**：`syncPeers()` 自动移除已下线节点，并在对端重连更换密钥时先移除旧公钥，避免残留节点反复触发 `invalid mac1` 握手报错。
 - **节点名冲突保护**：同一 `Network` 内不同节点使用相同 `Node ID` 时，服务端会自动下发新随机 ID（如 `win-xxxxxx` / `node-xxxxxx`）避免踢掉在线节点。
 
+## 快速体验：公共测试节点
+
+如需先体验组网与远程桌面，无需自建服务端，可直接使用公共测试中心节点（仅用于测试学习）。
+
+> **提示**：该测试节点部署在 Cloudflare 上，打洞与中继速度可能偏慢；如需更快、更稳定的体验，建议自行准备 VPS 或拥有公网 IP 的机器部署服务端。
+
+| 参数 | 值 | 说明 |
+| :--- | :--- | :--- |
+| 中心节点 URL | `https://p2p.ne.ac.cn` | 公共测试服务端 |
+| 认证 Token | `123456` | **必填项**，与服务端保持一致 |
+| Network ID | 自定义（如 `my-lan`） | 同组互通设备需填写一致 |
+| 本机 Node ID | 自定义（如 `win-01`） | 每台设备保持唯一 |
+| 混淆密钥 (`obfs_psk`) | 自定义 | 同组互通设备需填写一致 |
+
+![DF-5C P2P 配置示例](config-example.png)
+
 ## 二、Windows 客户端（完整版与清爽版）
 
 同一份 `windows-gui/P2PAgentGUI.cs` 通过条件编译（`/define:LITE`）同时构建两套版本：
@@ -105,6 +121,54 @@ Linux 服务端交互式启动同样支持安装 `df5c-p2ps` 自启服务；如�
 ### Linux 一键卸载
 执行 `sudo ./df5c-p2p-agent-linux-amd64 -u`（或 `-uninstall`），自动停止并移除 `df5c-p2p` 系统服务、删除 `agent.json` 配置与程序本身。
 
+
+### Docker Compose 一键部署服务端
+仓库根目录已提供 `Dockerfile`、`.dockerignore` 与 `docker-compose.yml`（多阶段构建，成品镜像约 10–15 MB，状态持久化在 `./data/networks-state.json`）。
+
+> **说明**：
+> - Docker 版仅在容器内运行 **HTTP**（默认映射 `8080:8080` 监听所有网卡，方便局域网直接打开 `/admin` 初始化配置），不在启动参数中配置 TLS 证书。
+> - 服务端与客户端原生支持纯 `http://` / `ws://` 正常工作（公网部署且已有反代时，可按需改为 `127.0.0.1:8080:8080` 或用防火墙仅放行反代），隧道业务流量仍受隧道加密与 `obfs_psk`（AES-256-GCM）保护，但 `/admin` 登录密码、节点 `Token` 与信令元信息会明文传输。
+> - 对外公网长期使用时，**必须**通过 Nginx / Caddy / 1Panel / 宝塔等反向代理终止为 **HTTPS/WSS** 后再开放访问。
+
+```bash
+# 1. 直接构建并后台启动（无需预先配置账号密码或 Token）
+docker compose up -d --build
+# 2. 查看日志
+docker compose logs -f
+```
+
+启动后访问管理后台 **`/admin`**，使用默认账号密码 **`admin` / `admin123`** 登录，进入 **「安全设置」** 标签页修改管理员用户名/密码，并按需勾选开启节点 **Token 认证**（支持一键随机生成，自动持久化到 `./data/networks-state.json`）。
+
+
+### Docker 命令行构建、运行与打包离线镜像
+如果不使用 `docker compose`，也可以直接用 `docker` 命令构建和运行：
+
+```bash
+# 1. 在项目根目录构建镜像（注意末尾的点）
+docker build -t df5c-p2p-server:latest .
+
+# 2. 创建数据目录并后台启动（默认监听所有网卡 8080，方便局域网打开 /admin 配置）
+mkdir -p ./data
+docker run -d --name df5c-p2p-server --restart unless-stopped \
+  -p 8080:8080 -v "$(pwd)/data:/data" df5c-p2p-server:latest
+
+# 3. 查看日志 / 停止并删除容器
+docker logs -f df5c-p2p-server
+docker rm -f df5c-p2p-server
+```
+
+如需把镜像打包成离线文件迁移到另一台服务器：
+```bash
+# 打包导出
+docker save -o df5c-p2p-server.tar df5c-p2p-server:latest
+# 或压缩体积更小
+docker save df5c-p2p-server:latest | gzip > df5c-p2p-server.tar.gz
+
+# 目标服务器导入（然后按上面的 docker run 启动即可）
+docker load -i df5c-p2p-server.tar
+# 或 gzip 包
+gunzip -c df5c-p2p-server.tar.gz | docker load
+```
 
 ## 五、macOS 命令行客户端
 

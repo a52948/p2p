@@ -458,6 +458,72 @@ func (h *Hub) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (h *Hub) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if !h.adminAuthOK(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		h.mu.RLock()
+		resp := map[string]any{
+			"admin_user":    h.adminUser,
+			"token_enabled": h.token != "",
+			"token":         h.token,
+			"default_pass":  h.adminPass == defaultAdminPass,
+		}
+		h.mu.RUnlock()
+		writeJSON(w, http.StatusOK, resp)
+	case http.MethodPost:
+		var req struct {
+			AdminUser    string  `json:"admin_user"`
+			AdminPass    string  `json:"admin_pass"`
+			TokenEnabled *bool   `json:"token_enabled"`
+			Token        *string `json:"token"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		h.mu.Lock()
+		newUser := strings.TrimSpace(req.AdminUser)
+		if newUser != "" {
+			h.adminUser = newUser
+		}
+		if req.AdminPass != "" {
+			h.adminPass = req.AdminPass
+		}
+		if req.TokenEnabled != nil {
+			if !*req.TokenEnabled {
+				h.token = ""
+			} else if req.Token != nil {
+				tok := strings.TrimSpace(*req.Token)
+				if tok == "" {
+					h.mu.Unlock()
+					http.Error(w, "开启 Token 认证时必须填写非空 Token", http.StatusBadRequest)
+					return
+				}
+				h.token = tok
+			}
+		} else if req.Token != nil {
+			h.token = strings.TrimSpace(*req.Token)
+		}
+		h.saveStateLocked()
+		resp := map[string]any{
+			"ok":            true,
+			"admin_user":    h.adminUser,
+			"token_enabled": h.token != "",
+			"token":         h.token,
+			"default_pass":  h.adminPass == defaultAdminPass,
+		}
+		h.mu.Unlock()
+		log.Printf("[SECURITY] admin settings updated via /admin (admin_user=%s token_enabled=%v)", resp["admin_user"], resp["token_enabled"])
+		writeJSON(w, http.StatusOK, resp)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 func (h *Hub) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" {
 		http.Redirect(w, r, "/admin", http.StatusFound)
@@ -1061,6 +1127,7 @@ func main() {
 	mux.HandleFunc("/api/v1/status", hub.handleStatus)
 	mux.HandleFunc("/api/v1/networks", hub.handleNetworks)
 	mux.HandleFunc("/api/v1/kick", hub.handleKick)
+	mux.HandleFunc("/api/v1/settings", hub.handleSettings)
 	mux.HandleFunc("/api/v1/peers", hub.handleListPeers)
 	mux.HandleFunc("/ws/signal", hub.handleSignalWS)
 	mux.HandleFunc("/ws/relay", hub.handleRelayWS)

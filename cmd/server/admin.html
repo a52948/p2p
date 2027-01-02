@@ -130,6 +130,7 @@
       <button class="tab active" data-tab="nodes">在线节点</button>
       <button class="tab" data-tab="subnets">网段管理</button>
       <button class="tab" data-tab="gen">配置生成器</button>
+      <button class="tab" data-tab="settings">安全设置</button>
     </div>
 
     <div id="tabNodes" class="card">
@@ -182,6 +183,29 @@
           </tbody>
         </table>
       </div>
+    </div>
+
+
+    <div id="tabSettings" class="card hidden">
+      <strong style="display:block;margin-bottom:6px;">后台账号密码与节点 Token 认证</strong>
+      <p class="muted" style="margin:0 0 12px;">首次启动默认账号密码为 <span class="mono">admin / admin123</span>，且默认关闭节点 Token 认证。修改后会立即持久化到 <span class="mono">networks-state.json</span>（重启容器不丢失）。</p>
+      <div class="grid-form">
+        <div class="field"><label>管理员用户名</label><input id="setUser" placeholder="例如 admin"></div>
+        <div class="field"><label>新管理员密码（留空不修改）</label><input id="setPass" type="password" autocomplete="new-password" placeholder="输入新密码"></div>
+      </div>
+      <div style="margin:10px 0 8px;">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px;">
+          <input type="checkbox" id="setTokenEnabled"> 开启节点 Token 认证（客户端连接必须填写一致的 Token）
+        </label>
+      </div>
+      <div class="grid-form" style="align-items:end;">
+        <div class="field"><label>节点 Token</label><input id="setToken" placeholder="输入随机强 Token"></div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="ghost" id="genTokenBtn">随机生成</button>
+          <button type="button" id="saveSettingsBtn">保存设置</button>
+        </div>
+      </div>
+      <div id="settingsMsg" class="ok-msg"></div>
     </div>
 
     <div id="tabGen" class="card hidden">
@@ -449,6 +473,79 @@
     $("filterInput").oninput = renderTable;
     $("saveSubnetBtn").onclick = saveSubnet;
 
+    async function loadSettings() {
+      try {
+        const res = await api("/api/v1/settings");
+        if (!res.ok) return;
+        const d = await res.json();
+        $("setUser").value = d.admin_user || "admin";
+        $("setPass").value = "";
+        $("setTokenEnabled").checked = !!d.token_enabled;
+        $("setToken").value = d.token || "";
+        $("setToken").disabled = !d.token_enabled;
+        const msg = $("settingsMsg");
+        if (d.default_pass) {
+          msg.className = "err";
+          msg.textContent = "当前仍在使用默认密码 admin123，建议立即修改。";
+        } else {
+          msg.className = "ok-msg";
+          msg.textContent = "";
+        }
+      } catch (_) {}
+    }
+
+    async function saveSettings() {
+      const msg = $("settingsMsg");
+      const admin_user = $("setUser").value.trim();
+      const admin_pass = $("setPass").value;
+      const token_enabled = $("setTokenEnabled").checked;
+      const token = $("setToken").value.trim();
+      if (!admin_user) {
+        msg.className = "err";
+        msg.textContent = "管理员用户名不能为空。";
+        return;
+      }
+      if (token_enabled && !token) {
+        msg.className = "err";
+        msg.textContent = "开启 Token 认证时，请先填写或随机生成 Token。";
+        return;
+      }
+      try {
+        const res = await api("/api/v1/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ admin_user, admin_pass, token_enabled, token })
+        });
+        if (!res.ok) {
+          msg.className = "err";
+          msg.textContent = await res.text();
+          return;
+        }
+        $("setPass").value = "";
+        if ($("gToken")) { $("gToken").value = token_enabled ? token : ""; renderConfigs(); }
+        msg.className = "ok-msg";
+        msg.textContent = token_enabled
+          ? "已保存并立即生效！新连接客户端请使用该 Token。"
+          : "已保存并立即生效（当前未开启节点 Token 认证）。";
+      } catch (e) {
+        msg.className = "err";
+        msg.textContent = "保存失败：" + e.message;
+      }
+    }
+
+    $("setTokenEnabled").onchange = () => {
+      $("setToken").disabled = !$("setTokenEnabled").checked;
+    };
+    $("genTokenBtn").onclick = () => {
+      const arr = new Uint8Array(12);
+      crypto.getRandomValues(arr);
+      $("setTokenEnabled").checked = true;
+      $("setToken").disabled = false;
+      $("setToken").value = Array.from(arr).map(b => b.toString(16).padStart(2, "0")).join("");
+    };
+    $("saveSettingsBtn").onclick = saveSettings;
+
+
     document.querySelectorAll(".tab").forEach(btn => {
       btn.onclick = () => {
         document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
@@ -457,6 +554,8 @@
         $("tabNodes").classList.toggle("hidden", t !== "nodes");
         $("tabSubnets").classList.toggle("hidden", t !== "subnets");
         $("tabGen").classList.toggle("hidden", t !== "gen");
+        $("tabSettings").classList.toggle("hidden", t !== "settings");
+        if (t === "settings") loadSettings();
       };
     });
 

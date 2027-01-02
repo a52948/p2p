@@ -1,0 +1,14 @@
+services:
+  df5c-p2p-server:
+    build: .
+    container_name: df5c-p2p-server
+    restart: unless-stopped
+    # 本容器仅运行 HTTP 协议，不直接配置 TLS 证书；
+    # 默认监听所有网卡 8080 端口，方便局域网直接打开 /admin 配置；
+    # 对外公网使用建议通过防火墙限制仅反代访问，并经 Nginx / Caddy / 1Panel / 宝塔终止为 HTTPS/WSS。
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    # 首次启动默认账号密码为 admin / admin123（默认不开启节点 Token），
+    # 登录 /admin ->「安全设置」即可修改账号密码并开启 Token 认证，自动持久化到 ./data/networks-state.json。
