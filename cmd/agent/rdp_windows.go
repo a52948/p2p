@@ -315,15 +315,29 @@ func (s *rdpServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		qmu.Unlock()
 	}
-	// Frame sender goroutine (~4 FPS; auto-upgrades to 1920px/q82 HD when zoomed in)
+	frameWake := make(chan struct{}, 1)
+	stopSend := make(chan struct{})
+	defer close(stopSend)
+	wakeFrame := func() {
+		select {
+		case frameWake <- struct{}{}:
+		default:
+		}
+	}
+
+	// Frame sender goroutine (~12 FPS with dirty-frame skip & immediate wake on input)
 	go func() {
 		defer close(done)
-		sendOne := func() error {
+		capState := &rdpCaptureState{}
+		sendOne := func(force bool) error {
 			mw, q := getCap()
-			jpg, err := captureScreenJPEG(q, mw)
+			jpg, skipped, err := capState.captureJPEG(q, mw, force)
 			if err != nil {
 				log.Printf("[RDP] captureScreenJPEG error: %v", err)
 				return err
+			}
+			if skipped {
+				return nil
 			}
 			writeMu.Lock()
 			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
@@ -334,14 +348,23 @@ func (s *rdpServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
-		if err := sendOne(); err != nil {
+		if err := sendOne(true); err != nil {
 			return
 		}
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(80 * time.Millisecond)
 		defer ticker.Stop()
-		for range ticker.C {
-			if err := sendOne(); err != nil {
+		for {
+			select {
+			case <-stopSend:
 				return
+			case <-ticker.C:
+				if err := sendOne(false); err != nil {
+					return
+				}
+			case <-frameWake:
+				if err := sendOne(false); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -368,9 +391,13 @@ func (s *rdpServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		if ev.Type == "quality" || ev.Type == "viewport" {
 			setCap(ev.Width, ev.Quality, ev.Mode)
+			wakeFrame()
 			continue
 		}
 		applyInputEvent(ev)
+		if ev.Type == "down" || ev.Type == "up" || ev.Type == "wheel" || ev.Type == "keydown" || ev.Type == "paste" {
+			wakeFrame()
+		}
 	}
 }
 
@@ -387,28 +414,51 @@ type rdpInputEvent struct {
 	Quality int    `json:"quality,omitempty"`
 }
 
-func captureScreenJPEG(quality, maxW int) ([]byte, error) {
+type rdpCaptureState struct {
+	buf      []byte
+	img      *image.RGBA
+	out      bytes.Buffer
+	lastHash uint64
+	lastW    int
+	lastQ    int
+	lastSent time.Time
+}
+
+func sampleBGRAHash(buf []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	const prime uint64 = 1099511628211
+	// Sample every ~97th pixel for microsecond dirty-frame detection
+	step := 97 * 4
+	for i := 0; i+3 < len(buf); i += step {
+		v := uint64(buf[i]) | (uint64(buf[i+1]) << 8) | (uint64(buf[i+2]) << 16)
+		h ^= v
+		h *= prime
+	}
+	return h
+}
+
+func (cs *rdpCaptureState) captureJPEG(quality, maxW int, force bool) ([]byte, bool, error) {
 	sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
 	sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
 	w, h := int(sw), int(sh)
 	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("invalid screen size %dx%d", w, h)
+		return nil, false, fmt.Errorf("invalid screen size %dx%d", w, h)
 	}
 	hdc, _, _ := procGetDC.Call(0)
 	if hdc == 0 {
-		return nil, fmt.Errorf("GetDC failed")
+		return nil, false, fmt.Errorf("GetDC failed")
 	}
 	defer procReleaseDC.Call(0, hdc)
 
 	memDC, _, _ := procCreateCompatibleDC.Call(hdc)
 	if memDC == 0 {
-		return nil, fmt.Errorf("CreateCompatibleDC failed")
+		return nil, false, fmt.Errorf("CreateCompatibleDC failed")
 	}
 	defer procDeleteDC.Call(memDC)
 
 	bmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(w), uintptr(h))
 	if bmp == 0 {
-		return nil, fmt.Errorf("CreateCompatibleBitmap failed")
+		return nil, false, fmt.Errorf("CreateCompatibleBitmap failed")
 	}
 	defer procDeleteObject.Call(bmp)
 
@@ -417,7 +467,7 @@ func captureScreenJPEG(quality, maxW int) ([]byte, error) {
 	// Win32 GDI requirement: deselect bmp from memDC before calling GetDIBits!
 	procSelectObject.Call(memDC, old)
 	if ok == 0 {
-		return nil, fmt.Errorf("BitBlt failed")
+		return nil, false, fmt.Errorf("BitBlt failed")
 	}
 
 	var bi bitmapInfoHeader
@@ -428,20 +478,32 @@ func captureScreenJPEG(quality, maxW int) ([]byte, error) {
 	bi.BiBitCount = 32
 	bi.BiCompression = biRGB
 
-	buf := make([]byte, w*h*4)
-	ret, _, _ := procGetDIBits.Call(memDC, bmp, 0, uintptr(h), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bi)), 0)
+	need := w * h * 4
+	if cap(cs.buf) < need {
+		cs.buf = make([]byte, need)
+	} else {
+		cs.buf = cs.buf[:need]
+	}
+	ret, _, _ := procGetDIBits.Call(memDC, bmp, 0, uintptr(h), uintptr(unsafe.Pointer(&cs.buf[0])), uintptr(unsafe.Pointer(&bi)), 0)
 	if ret == 0 {
-		return nil, fmt.Errorf("GetDIBits failed")
+		return nil, false, fmt.Errorf("GetDIBits failed")
 	}
 
-	// Downscale if wider than 1280px so JPEG stays compact over RELAY
+	hash := sampleBGRAHash(cs.buf)
+	if !force && hash == cs.lastHash && maxW == cs.lastW && quality == cs.lastQ && time.Since(cs.lastSent) < 1500*time.Millisecond {
+		return nil, true, nil
+	}
+
 	outW, outH := w, h
 	if maxW > 0 && outW > maxW {
 		outH = h * maxW / w
 		outW = maxW
 	}
-	img := image.NewRGBA(image.Rect(0, 0, outW, outH))
-	pix := img.Pix
+	if cs.img == nil || cs.img.Bounds().Dx() != outW || cs.img.Bounds().Dy() != outH {
+		cs.img = image.NewRGBA(image.Rect(0, 0, outW, outH))
+	}
+	pix := cs.img.Pix
+	buf := cs.buf
 	if outW == w && outH == h {
 		for i := 0; i < len(buf); i += 4 {
 			pix[i+0] = buf[i+2] // R
@@ -466,11 +528,15 @@ func captureScreenJPEG(quality, maxW int) ([]byte, error) {
 		}
 	}
 
-	var out bytes.Buffer
-	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, err
+	cs.out.Reset()
+	if err := jpeg.Encode(&cs.out, cs.img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, false, err
 	}
-	return out.Bytes(), nil
+	cs.lastHash = hash
+	cs.lastW = maxW
+	cs.lastQ = quality
+	cs.lastSent = time.Now()
+	return cs.out.Bytes(), false, nil
 }
 
 func applyInputEvent(ev rdpInputEvent) {
@@ -670,7 +736,7 @@ const rdpViewerHTML = `<!doctype html>
   button:hover{background:#1d4ed8}
   #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
   #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000;overflow:hidden}
-  #screen{width:100%;height:100%;object-fit:contain;image-rendering:auto;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #screen{width:100%;height:100%;object-fit:contain;image-rendering:auto;outline:none;cursor:default;user-select:none;touch-action:none;-webkit-touch-callout:none}
   #stage.rotated{top:50%;left:50%;right:auto;bottom:auto;width:100dvh;width:100vh;height:100vw;transform:translate(-50%,-50%) rotate(90deg);transform-origin:center center}
   #tools{position:fixed;top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));display:none;gap:6px;z-index:12}
   #tools button{width:auto;margin:0;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:13px;font-weight:500;backdrop-filter:blur(4px)}
@@ -868,15 +934,33 @@ async function login() {
 function btnName(b) { return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left'); }
 function mapCoords(clientX, clientY) {
   const r = img.getBoundingClientRect();
+  const nw = img.naturalWidth || 0;
+  const nh = img.naturalHeight || 0;
   if (isRotated) {
+    const bw = r.height || 1;
+    const bh = r.width || 1;
+    let drawW = bw, drawH = bh, offX = 0, offY = 0;
+    if (nw > 0 && nh > 0) {
+      const ir = nw / nh, br = bw / bh;
+      if (br > ir) { drawW = bh * ir; offX = (bw - drawW) / 2; }
+      else { drawH = bw / ir; offY = (bh - drawH) / 2; }
+    }
     return {
-      x: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1))),
-      y: Math.max(0, Math.min(1, 1 - (clientX - r.left) / (r.width || 1)))
+      x: Math.max(0, Math.min(1, (clientY - r.top - offX) / (drawW || 1))),
+      y: Math.max(0, Math.min(1, (r.right - clientX - offY) / (drawH || 1)))
     };
   }
+  const bw = r.width || 1;
+  const bh = r.height || 1;
+  let drawW = bw, drawH = bh, offX = 0, offY = 0;
+  if (nw > 0 && nh > 0) {
+    const ir = nw / nh, br = bw / bh;
+    if (br > ir) { drawW = bh * ir; offX = (bw - drawW) / 2; }
+    else { drawH = bw / ir; offY = (bh - drawH) / 2; }
+  }
   return {
-    x: Math.max(0, Math.min(1, (clientX - r.left) / (r.width || 1))),
-    y: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1)))
+    x: Math.max(0, Math.min(1, (clientX - r.left - offX) / (drawW || 1))),
+    y: Math.max(0, Math.min(1, (clientY - r.top - offY) / (drawH || 1)))
   };
 }
 function norm(e) { return mapCoords(e.clientX, e.clientY); }

@@ -535,7 +535,7 @@ const darwinRDPViewerHTML = `<!doctype html>
   button:hover{background:#1d4ed8}
   #err{min-height:18px;margin-top:8px;font-size:12px;color:#fca5a5}
   #stage{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000;overflow:hidden}
-  #screen{width:100%;height:100%;object-fit:contain;image-rendering:auto;outline:none;cursor:crosshair;user-select:none;touch-action:none;-webkit-touch-callout:none}
+  #screen{width:100%;height:100%;object-fit:contain;image-rendering:auto;outline:none;cursor:default;user-select:none;touch-action:none;-webkit-touch-callout:none}
   #stage.rotated{top:50%;left:50%;right:auto;bottom:auto;width:100dvh;width:100vh;height:100vw;transform:translate(-50%,-50%) rotate(90deg);transform-origin:center center}
   #tools{position:fixed;top:max(8px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));display:none;gap:6px;z-index:12}
   #tools button{width:auto;margin:0;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid #334155;color:#e2e8f0;font-size:13px;font-weight:500;backdrop-filter:blur(4px)}
@@ -733,15 +733,33 @@ async function login() {
 function btnName(b) { return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left'); }
 function mapCoords(clientX, clientY) {
   const r = img.getBoundingClientRect();
+  const nw = img.naturalWidth || 0;
+  const nh = img.naturalHeight || 0;
   if (isRotated) {
+    const bw = r.height || 1;
+    const bh = r.width || 1;
+    let drawW = bw, drawH = bh, offX = 0, offY = 0;
+    if (nw > 0 && nh > 0) {
+      const ir = nw / nh, br = bw / bh;
+      if (br > ir) { drawW = bh * ir; offX = (bw - drawW) / 2; }
+      else { drawH = bw / ir; offY = (bh - drawH) / 2; }
+    }
     return {
-      x: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1))),
-      y: Math.max(0, Math.min(1, 1 - (clientX - r.left) / (r.width || 1)))
+      x: Math.max(0, Math.min(1, (clientY - r.top - offX) / (drawW || 1))),
+      y: Math.max(0, Math.min(1, (r.right - clientX - offY) / (drawH || 1)))
     };
   }
+  const bw = r.width || 1;
+  const bh = r.height || 1;
+  let drawW = bw, drawH = bh, offX = 0, offY = 0;
+  if (nw > 0 && nh > 0) {
+    const ir = nw / nh, br = bw / bh;
+    if (br > ir) { drawW = bh * ir; offX = (bw - drawW) / 2; }
+    else { drawH = bw / ir; offY = (bh - drawH) / 2; }
+  }
   return {
-    x: Math.max(0, Math.min(1, (clientX - r.left) / (r.width || 1))),
-    y: Math.max(0, Math.min(1, (clientY - r.top) / (r.height || 1)))
+    x: Math.max(0, Math.min(1, (clientX - r.left - offX) / (drawW || 1))),
+    y: Math.max(0, Math.min(1, (clientY - r.top - offY) / (drawH || 1)))
   };
 }
 function norm(e) { return mapCoords(e.clientX, e.clientY); }
