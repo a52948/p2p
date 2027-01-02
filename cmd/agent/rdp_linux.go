@@ -443,7 +443,9 @@ func (s *linuxRDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[RDP] Linux viewer connected from %s", rdpLinuxClientIP(r))
+	viewerIP := rdpLinuxClientIP(r)
+	log.Printf("[RDP] Linux viewer connected from %s", viewerIP)
+	defer log.Printf("[RDP] Linux viewer disconnected from %s", viewerIP)
 	var qmu sync.Mutex
 	capW, capQ := 1920, 78
 	getCap := func() (int, int) {

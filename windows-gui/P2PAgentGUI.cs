@@ -78,6 +78,7 @@ namespace DF5CP2PGUI
         private TextBox txtRdpPass;
         private TextBox txtRdpPort;
         private bool rdpListening = false;
+        private int rdpActiveViewers = 0;
         private bool suppressRdpAutoRestart = false;
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunRegName = "DF-5C P2P";
@@ -105,6 +106,8 @@ namespace DF5CP2PGUI
         private double statLossPct = 0;
         private int statOnlinePeers = 0;
         private string myVirtualIp = "";
+        private string myPublicIp = "";
+        private ToolTip ttStatus;
         private bool statRunning = false;
 
         private sealed class DoubleBufferedPanel : Panel
@@ -282,18 +285,24 @@ namespace DF5CP2PGUI
             };
             btnClearLog.Click += (s, e) => txtLogs.Clear();
 
+            var pnlStatus = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 28,
+                BackColor = Color.FromArgb(248, 250, 252),
+                Padding = new Padding(14, 0, 14, 0)
+            };
             lblStatus = new Label
             {
                 Text = "● 状态：未连接",
-                Dock = DockStyle.Right,
-                Width = 340,
-                Padding = new Padding(0, 0, 10, 0),
-                TextAlign = ContentAlignment.MiddleRight,
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(100, 116, 139),
                 Cursor = Cursors.Hand
             };
-            var ttStatus = new ToolTip();
+            ttStatus = new ToolTip();
             ttStatus.SetToolTip(lblStatus, "点击复制本机虚拟 IP");
             lblStatus.Click += (s, e) =>
             {
@@ -307,6 +316,7 @@ namespace DF5CP2PGUI
                     catch { }
                 }
             };
+            pnlStatus.Controls.Add(lblStatus);
 
             btnAbout = new Button
             {
@@ -321,9 +331,9 @@ namespace DF5CP2PGUI
             btnAbout.Click += (s, e) => ShowAboutDialog();
 
 #if LITE
-            pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnClearLog, btnAbout, lblStatus });
+            pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnClearLog, btnAbout });
 #else
-            pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnPortCfg, btnClearLog, btnAbout, lblStatus });
+            pnlTop.Controls.AddRange(new Control[] { btnToggle, btnToggleConfig, btnScanPorts, btnPortCfg, btnClearLog, btnAbout });
 #endif
 
             // 2) Collapsible Configuration Panel
@@ -797,6 +807,7 @@ namespace DF5CP2PGUI
             Controls.Add(splitMain);
             Controls.Add(pnlStats);
             Controls.Add(pnlConfig);
+            Controls.Add(pnlStatus);
             Controls.Add(pnlTop);
 
             Shown += (s, e) => AdjustSplitter();
@@ -1120,14 +1131,30 @@ namespace DF5CP2PGUI
                 lblStatus.Text = "● 状态：未连接";
                 lblStatus.ForeColor = Color.FromArgb(100, 116, 139);
                 trayIcon.Text = "DF-5C P2P - 未连接";
+                if (ttStatus != null) ttStatus.SetToolTip(lblStatus, "未连接");
                 return;
             }
             string statusText = string.IsNullOrEmpty(myVirtualIp) ? "● 运行中" : ("● 运行中 · " + myVirtualIp);
+            if (!string.IsNullOrEmpty(myPublicIp))
+            {
+                statusText += " · 公网 " + myPublicIp;
+            }
+            Color statusColor = Color.FromArgb(22, 163, 74);
 #if !LITE
             if (rdpListening)
             {
-                statusText += " · 被控✓";
-                trayIcon.Text = "DF-5C P2P - 运行中（被控已开）";
+                if (rdpActiveViewers > 0)
+                {
+                    statusText += " · 正在被控(" + rdpActiveViewers + ")";
+                    statusColor = Color.FromArgb(217, 119, 6);
+                    trayIcon.Text = "DF-5C P2P - 运行中（正在被控）";
+                }
+                else
+                {
+                    statusText += " · 允许被控";
+                    statusColor = Color.FromArgb(22, 163, 74);
+                    trayIcon.Text = "DF-5C P2P - 运行中（允许被控）";
+                }
             }
             else
             {
@@ -1137,7 +1164,13 @@ namespace DF5CP2PGUI
             trayIcon.Text = "DF-5C P2P - 运行中";
 #endif
             lblStatus.Text = statusText;
-            lblStatus.ForeColor = Color.FromArgb(22, 163, 74);
+            lblStatus.ForeColor = statusColor;
+            if (ttStatus != null)
+            {
+                string tip = string.IsNullOrEmpty(myVirtualIp) ? "点击复制本机虚拟 IP" : ("点击复制本机虚拟 IP: " + myVirtualIp);
+                if (!string.IsNullOrEmpty(myPublicIp)) tip += "\r\n本机公网 IP: " + myPublicIp;
+                ttStatus.SetToolTip(lblStatus, tip);
+            }
         }
 
         private void UpdateRunningState(bool running)
@@ -1158,7 +1191,9 @@ namespace DF5CP2PGUI
                 statLossPct = 0;
                 statOnlinePeers = 0;
                 myVirtualIp = "";
+                myPublicIp = "";
                 rdpListening = false;
+                rdpActiveViewers = 0;
                 RefreshStatusLabel();
                 btnToggle.Text = "连接 VPN";
                 btnToggle.BackColor = Color.FromArgb(37, 99, 235);
@@ -1220,6 +1255,34 @@ namespace DF5CP2PGUI
                     RefreshStatusLabel();
                 });
             }
+            else if (line.IndexOf("[RDP] viewer connected from ", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     line.IndexOf("[RDP] viewer disconnected from ", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var mAct = Regex.Match(line, @"active=(\d+)");
+                bool isConn = line.IndexOf("viewer connected from ", StringComparison.OrdinalIgnoreCase) >= 0;
+                SafeInvoke(() =>
+                {
+                    int parsed;
+                    if (mAct.Success && int.TryParse(mAct.Groups[1].Value, out parsed))
+                        rdpActiveViewers = parsed;
+                    else
+                        rdpActiveViewers = isConn ? (rdpActiveViewers + 1) : Math.Max(0, rdpActiveViewers - 1);
+                    RefreshStatusLabel();
+                });
+            }
+            var stunMatch = Regex.Match(line, @"\[STUN\] public endpoint:\s*(\[[^\]]+\]|[0-9a-fA-F\.:]+?):\d+");
+            if (stunMatch.Success)
+            {
+                string epIp = stunMatch.Groups[1].Value.Trim('[', ']', ' ');
+                if (!string.IsNullOrEmpty(epIp) && epIp != myPublicIp)
+                {
+                    SafeInvoke(() =>
+                    {
+                        myPublicIp = epIp;
+                        RefreshStatusLabel();
+                    });
+                }
+            }
             else if (line.IndexOf("[RDP] remote_desktop_enabled=true but password is empty", StringComparison.OrdinalIgnoreCase) >= 0 ||
                      line.IndexOf("[RDP] failed to listen", StringComparison.OrdinalIgnoreCase) >= 0 ||
                      line.IndexOf("[RDP] server stopped", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1227,6 +1290,7 @@ namespace DF5CP2PGUI
                 SafeInvoke(() =>
                 {
                     rdpListening = false;
+                    rdpActiveViewers = 0;
                     RefreshStatusLabel();
                 });
             }
@@ -1571,6 +1635,30 @@ namespace DF5CP2PGUI
             }
         }
 
+        private static bool IsPrivateIpEndpoint(string ep)
+        {
+            if (string.IsNullOrEmpty(ep)) return false;
+            string host = ep;
+            if (host.StartsWith("["))
+            {
+                int end = host.IndexOf(']');
+                if (end > 1) host = host.Substring(1, end - 1);
+            }
+            else
+            {
+                int colon = host.LastIndexOf(':');
+                if (colon > 0) host = host.Substring(0, colon);
+            }
+            if (host.StartsWith("10.") || host.StartsWith("192.168.") || host.StartsWith("127.")) return true;
+            if (host.StartsWith("172."))
+            {
+                var parts = host.Split('.');
+                int second;
+                if (parts.Length >= 2 && int.TryParse(parts[1], out second) && second >= 16 && second <= 31) return true;
+            }
+            return false;
+        }
+
         private void UpdatePeersList(string json)
         {
             string selectedId = lvPeers.SelectedItems.Count > 0 ? lvPeers.SelectedItems[0].Text : null;
@@ -1587,6 +1675,10 @@ namespace DF5CP2PGUI
                 string direct = ExtractJsonString(obj, "direct_addr", "");
                 string stun = ExtractJsonString(obj, "stun_addr", "");
                 string pubAddr = !string.IsNullOrEmpty(direct) ? direct : stun;
+                if (!string.IsNullOrEmpty(direct) && !string.IsNullOrEmpty(stun) && IsPrivateIpEndpoint(direct) && direct != stun)
+                {
+                    pubAddr = stun + " (直连 " + direct + ")";
+                }
 
                 string lanText = "";
                 var lanMatch = Regex.Match(obj, "\"lan_addrs\"\\s*:\\s*\\[(.*?)\\]");

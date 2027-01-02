@@ -356,7 +356,9 @@ func (s *darwinRDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[RDP] macOS viewer connected from %s", darwinRDPClientIP(r))
+	viewerIP := darwinRDPClientIP(r)
+	log.Printf("[RDP] macOS viewer connected from %s", viewerIP)
+	defer log.Printf("[RDP] macOS viewer disconnected from %s", viewerIP)
 	var qmu sync.Mutex
 	capW, capQ := 1920, 78
 	getCap := func() (int, int) {

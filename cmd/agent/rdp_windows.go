@@ -102,8 +102,9 @@ type rdpLoginState struct {
 type rdpServer struct {
 	password string
 	mu       sync.Mutex
-	attempts map[string]*rdpLoginState
-	sessions map[string]time.Time
+	attempts      map[string]*rdpLoginState
+	sessions      map[string]time.Time
+	activeViewers int
 }
 
 func (a *Agent) maybeStartRemoteDesktop(virtualIP string) {
@@ -282,7 +283,21 @@ func (s *rdpServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	done := make(chan struct{})
 
 	rdpDPIOnce.Do(func() { _, _, _ = procSetProcessDPIAware.Call() })
-	log.Printf("[RDP] viewer connected from %s", rdpClientIP(r))
+	viewerIP := rdpClientIP(r)
+	s.mu.Lock()
+	s.activeViewers++
+	curActive := s.activeViewers
+	s.mu.Unlock()
+	log.Printf("[RDP] viewer connected from %s (active=%d)", viewerIP, curActive)
+	defer func() {
+		s.mu.Lock()
+		if s.activeViewers > 0 {
+			s.activeViewers--
+		}
+		remActive := s.activeViewers
+		s.mu.Unlock()
+		log.Printf("[RDP] viewer disconnected from %s (active=%d)", viewerIP, remActive)
+	}()
 
 	var qmu sync.Mutex
 	capW, capQ := 1920, 78
